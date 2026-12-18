@@ -377,14 +377,16 @@ def _local_training_diagnostics(
     return record
 
 
-def _gather_diagnostic_records(local: dict[str, Any]) -> list[dict[str, Any]]:
+def _gather_diagnostic_records(local: dict[str, Any], dp_group_info: Any = None) -> list[dict[str, Any]]:
     """Gather one diagnostics record from every data-parallel rank."""
-    world_size = dist.get_world_size()
+    # A singleton DP mesh has no process group. None would select the entire TP world.
+    world_size = dist.get_world_size() if dp_group_info is None else dp_group_info.rank_size
     gathered: list[Optional[dict[str, Any]]] = [None] * world_size
     if world_size == 1:
         gathered[0] = local
     else:
-        dist.all_gather_object(gathered, local)
+        group = None if dp_group_info is None else dp_group_info.group
+        dist.all_gather_object(gathered, local, group=group)
     return [record for record in gathered if record is not None]
 
 
@@ -473,6 +475,7 @@ def _add_target_diagnostics(
 def summarize_training_diagnostics(
     experience: ExperienceBatch,
     actor_log_probs: Any = None,
+    dp_group_info: Any = None,
 ) -> dict[str, float]:
     """Summarize targets and tokens, optionally comparing pre-update probabilities.
 
@@ -481,7 +484,7 @@ def summarize_training_diagnostics(
     This function only reads detached tensors and never changes training inputs.
     """
     records = _gather_diagnostic_records(
-        _local_training_diagnostics(experience, actor_log_probs)
+        _local_training_diagnostics(experience, actor_log_probs), dp_group_info
     )
     if dist.get_rank() != 0:
         return {}

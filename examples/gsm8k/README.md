@@ -4,6 +4,87 @@
 
 Use the paired native and unified runs to compare GSM8K reward, step time and rollout throughput with full models. To check sampled-token log-probability equality after an operator or parallelism change, use the [two-step consistency checks](../consistency/README.md).
 
+<!-- markdownlint-disable-next-line MD033 -->
+<a id="deepseek-v4-1-parallel"></a>
+
+## DeepSeek V4.1 single-node tests
+
+Run from the repository root. With the project test dependencies installed, the following checks cover topology,
+packed sequences, reload and diagnostics without an NPU, checkpoints or data.
+
+~~~bash
+python -m pytest -q tests/ut/trainer/test_deepseek_v41_parallel.py \
+  tests/ut/rollout/test_rollout_topology.py tests/ut/utils/test_monitoring_metrics.py
+~~~
+
+For A3, use Python 3.12, CANN 9.2.1, vLLM and vLLM-Ascend 0.30.0, the pinned Hyper-Parallel wheel and training dependencies.
+Choose the block matching your devices. Replace the absolute paths with a matching pair of HF and vLLM checkpoints
+including tokenizers, a GSM8K parquet file and a fresh writable log directory supporting symlinks.
+Arguments are **trainer DP, trainer TP, rollout DP, rollout TP**. Both DP × TP products equal the visible device count.
+The two roles take turns on the same devices. EP shares the trainer devices.
+
+Each block runs preflight, unchanged-policy reload, three synthetic-reward steps and three GSM8K steps in sequence.
+Preflight checks files and configuration only. A failed command stops the sequence.
+
+### 4L4E on 8 devices, trainer EP 4
+
+~~~bash
+unset EP EDP_SHARD ENGRAM_ASSETS PREFLIGHT_ONLY DEEPSEEK_V41_HCPRE
+export HF_MODEL=/models/DeepSeek-V41-tiny-4L-4E-hf
+export VLLM_MODEL=/models/DeepSeek-V41-tiny-4L-4E-vllm
+export TRAIN_DATA=/data/gsm8k/train.parquet
+export LOG_DIR=/output/deepseek_v41/4l4e
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export GLOBAL_PROMPTS=8 STEPS=3 DEEPSEEK_V41_RUNTIME=compat
+RUN=examples/gsm8k/scripts/run_deepseek_v41_parallel.sh
+
+PREFLIGHT_ONLY=1 bash "$RUN" 2 4 4 2 &&
+MODE=reload bash "$RUN" 2 4 4 2 &&
+MODE=reward_fixture bash "$RUN" 2 4 4 2 &&
+MODE=train bash "$RUN" 4 2 4 2
+~~~
+
+### 8L8E on 16 devices, trainer EP 8
+
+~~~bash
+unset EP EDP_SHARD ENGRAM_ASSETS PREFLIGHT_ONLY DEEPSEEK_V41_HCPRE
+export HF_MODEL=/models/DeepSeek-V41-tiny-8L-8E/hf
+export VLLM_MODEL=/models/DeepSeek-V41-tiny-8L-8E/vllm
+export TRAIN_DATA=/data/gsm8k/train.parquet
+export LOG_DIR=/output/deepseek_v41/8l8e
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+export GLOBAL_PROMPTS=16 STEPS=3 DEEPSEEK_V41_RUNTIME=compat
+RUN=examples/gsm8k/scripts/run_deepseek_v41_parallel.sh
+
+PREFLIGHT_ONLY=1 bash "$RUN" 4 4 8 2 &&
+MODE=reload bash "$RUN" 4 4 8 2 &&
+MODE=reward_fixture bash "$RUN" 4 4 8 2 &&
+MODE=train bash "$RUN" 8 2 8 2
+~~~
+
+### Check the results
+
+~~~bash
+grep -hE 'completed |reload=0->1|rollout_log_probs_diff_mean|Failed to load weights|Traceback|Non-finite' "$LOG_DIR"/*.log
+~~~
+
+Look for `completed reload`, `completed reward_fixture` and `completed train`. Investigate NaNs, weight-loading failures and tracebacks.
+
+- **Reload** requires identical greedy tokens before and after publication and a maximum absolute LogP difference
+  within `RELOAD_ATOL` (default 0.01). Both models measured zero.
+- **Synthetic rewards** assign scores 0 through 3 by sample index within each prompt. Expect `reward/mean=1.5`,
+  `train/advantage_min < 0 < train/advantage_max` and a finite positive `train/gradient_norm` at every step.
+- **Both training modes** require positive `training/log_probs_valid_tokens`, finite `training/rollout_log_probs_diff_mean`
+  and `weight_sync/streaming_acked_buckets` equal to a positive `weight_sync/streaming_bucket_count`.
+  Three-step token-weighted LogP MAE (synthetic / GSM8K) measured 0.003667 / 0.003511 for 4L4E and
+  0.004830 / 0.004710 for 8L8E. These are reference observations. Both models scored zero on GSM8K, so the runs do not establish convergence.
+
+The tested checkpoints have two Engram heads and support rollout TP 1 or 2. EP defaults to 1 for trainer TP 1,
+otherwise to the greatest common divisor of device and expert counts. The launcher uses the HF checkpoint's
+`engram_assets.json` or rebuilds it from the rollout configuration. For a separate file, export `ENGRAM_ASSETS` after the unset line.
+These runs used `compat` for cropped models. Native execution and full-scale training remain unverified.
+See the [Chinese guide](README.zh.md#deepseek-v4-1-parallel) for additional layouts and runtime options.
+
 ## 50-step training recipes
 
 | Model | Native | Unified | Launcher |

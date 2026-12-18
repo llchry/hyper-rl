@@ -15,6 +15,7 @@
 """vLLM worker hooks used by Actor-to-rollout weight synchronization."""
 import asyncio
 import base64
+from contextlib import nullcontext
 import gc
 from importlib.metadata import version as package_version
 import inspect
@@ -41,6 +42,7 @@ from hyper_rl.workers.engine.model import (
     NATIVE_DEEPSEEK_V4_ARCHITECTURE,
     UNIFIED_MODEL_ARCHITECTURES,
 )
+from hyper_rl.weight_sync.deepseek_v41_reload import verify_sink_reload
 from hyper_rl.weight_sync.model_adapter import rollout_tensor_descriptions
 from hyper_rl.weight_sync.packed_weight import unpack_packed_weights
 from hyper_rl.weight_sync.vllm_client import KEEP_SCHEDULER_PAUSED_TAG
@@ -472,10 +474,13 @@ def _deepseek_v41_expected_checkpoint_names(worker: Any, model: Any) -> set[str]
             expected.add(name.replace(".gate.e_score_correction_bias", ".gate.bias"))
             continue
         expected.add(name)
-    number_of_experts = int(
-        getattr(worker.model_config.hf_config, "n_routed_experts", 0)
-        or 0
-    )
+    hf_config = worker.model_config.hf_config
+    text = getattr(hf_config, "text_config", None)
+    nested_count = (text.get("n_routed_experts") if isinstance(text, Mapping)
+                    else getattr(text, "n_routed_experts", None))
+    number_of_experts = int(nested_count or getattr(hf_config, "n_routed_experts", 0) or 0)
+    if fused_expert_prefixes and not number_of_experts:
+        raise RuntimeError("DeepSeek-V4.1 fused experts require n_routed_experts in the rollout config")
     if not fused_expert_prefixes and number_of_experts:
         raise RuntimeError("DeepSeek-V4.1 rollout has no fused expert storage")
     for prefix in fused_expert_prefixes:
@@ -500,6 +505,7 @@ def _load_deepseek_v41_checkpoint_weights(worker: Any, model: Any, weights: list
 
     if not getattr(worker, "_rl_layerwise_reload", False):
         worker._rl_expected_weights = _deepseek_v41_expected_checkpoint_names(worker, model)
+        worker._rl_attention_sinks = {}
         worker._rl_received_weights = set()
         with torch.device(worker.device):
             initialize_layerwise_reload(model)
@@ -513,6 +519,8 @@ def _load_deepseek_v41_checkpoint_weights(worker: Any, model: Any, weights: list
             raise ValueError(f"Duplicate DeepSeek-V4.1 checkpoint weight {name!r}")
         # Layerwise loaders may retain inputs until the other fused projections arrive.
         # Own their storage before acknowledging and releasing the IPC producer buffer.
+        if name.endswith(".self_attn.attn_sink") and NATIVE_DEEPSEEK_V41_ARCHITECTURE in _worker_architectures(worker):
+            worker._rl_attention_sinks[name] = weight.clone()
         loaded = model.load_weights([(name, weight.clone())])
         if not loaded:
             raise RuntimeError(f"DeepSeek-V4.1 loader did not accept local weight {name!r}")
@@ -559,8 +567,13 @@ def _finalize_moe_checkpoint_reload(worker: Any) -> None:
     missing = worker._rl_expected_weights - worker._rl_received_weights
     if missing:
         raise RuntimeError(f"MoE checkpoint update is incomplete: missing={sorted(missing)}")
-    with torch.device(worker.device):
-        finalize_layerwise_reload(worker.model_runner.get_model(), worker.model_config)
+    model = worker.model_runner.get_model()
+    verification = nullcontext()
+    if NATIVE_DEEPSEEK_V41_ARCHITECTURE in _worker_architectures(worker):
+        verification = verify_sink_reload(model, worker._rl_attention_sinks, version=worker._rl_pending_policy_version)
+    with verification:
+        with torch.device(worker.device):
+            finalize_layerwise_reload(model, worker.model_config)
     torch.npu.current_stream().synchronize()
 
 
@@ -627,6 +640,7 @@ def _clear_pending_update(worker: Any) -> None:
     """Reset the pending version before a new update starts."""
     worker._rl_pending_policy_version = None
     worker._rl_layerwise_reload = False
+    worker._rl_attention_sinks = {}
     worker._rl_expected_weights = set()
     worker._rl_received_weights = set()
 
@@ -660,6 +674,8 @@ def _finish_custom_weight_update(worker: Any, *, reset_lora_state: bool = False)
         worker.model_runner.get_model().finish_weight_update()
     if getattr(worker, "_rl_layerwise_reload", False):
         _finalize_moe_checkpoint_reload(worker)
+    elif NATIVE_DEEPSEEK_V41_ARCHITECTURE in _worker_architectures(worker):
+        raise RuntimeError("V4.1 publication requires a layerwise reload with attention sink verification")
     if NATIVE_QWEN3_5_ARCHITECTURE in _worker_architectures(worker):
         expected = getattr(worker, "_rl_expected_weights", set())
         missing = expected - getattr(worker, "_rl_received_weights", set())

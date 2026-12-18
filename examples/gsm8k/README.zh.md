@@ -4,6 +4,126 @@
 
 这里提供完整模型在 GSM8K 上的 native 与 unified 训练对照，比较 reward、耗时和吞吐。验证算子或并行改动后逐 token 的 log-prob 是否一致，请使用[两步数值验收](../consistency/README.md)。
 
+<!-- markdownlint-disable-next-line MD033 -->
+<a id="deepseek-v4-1-parallel"></a>
+
+## DeepSeek V4.1 单机同步训推测试
+
+从仓库根目录执行。训练和推理轮流使用同一组设备。启动参数依次为 **训练 DP、训练 TP、推理 DP、推理 TP**，两端的 DP × TP 均须等于可见设备数。EP 复用训练设备。
+
+### 本地单元测试
+
+在已安装项目测试依赖的环境中运行以下命令，无需 NPU、模型或数据集。覆盖并行配置、序列对齐、权重重载和指标聚合。
+
+~~~bash
+python -m pytest -q tests/ut/trainer/test_deepseek_v41_parallel.py \
+  tests/ut/rollout/test_rollout_topology.py tests/ut/utils/test_monitoring_metrics.py
+~~~
+
+### A3 回归测试
+
+实测环境为 Python 3.12、CANN 9.2.1、vLLM 和 vLLM-Ascend 0.30.0，需安装[项目锁定的 Hyper-Parallel wheel](../../pyproject.toml) 和训练依赖。
+根据可用设备选择下面一组命令。若另有 Engram 资源文件，在 `unset` 之后设置 `export ENGRAM_ASSETS=/path/to/engram_assets.json`。请将路径替换为容器内的绝对路径。HF 和 vLLM 目录须包含同一策略的对应权重、配置和 tokenizer。
+模型与数据可只读挂载。每次测试使用独立、可写且支持符号链接的日志目录。
+
+每组依次执行预检、原权重重载、3 步人工奖励训练和 3 步真实 GSM8K 奖励训练。任一命令失败，后续命令不会执行。
+预检只准备文件并检查配置。重载和人工奖励使用不同的训推拓扑，真实奖励使用相同拓扑。
+
+#### 4L4E，8 个设备，训练 EP 4
+
+~~~bash
+unset EP EDP_SHARD ENGRAM_ASSETS PREFLIGHT_ONLY DEEPSEEK_V41_HCPRE
+export HF_MODEL=/models/DeepSeek-V41-tiny-4L-4E-hf
+export VLLM_MODEL=/models/DeepSeek-V41-tiny-4L-4E-vllm
+export TRAIN_DATA=/data/gsm8k/train.parquet
+export LOG_DIR=/output/deepseek_v41/4l4e
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export GLOBAL_PROMPTS=8 STEPS=3 DEEPSEEK_V41_RUNTIME=compat
+RUN=examples/gsm8k/scripts/run_deepseek_v41_parallel.sh
+
+PREFLIGHT_ONLY=1 bash "$RUN" 2 4 4 2 &&
+MODE=reload bash "$RUN" 2 4 4 2 &&
+MODE=reward_fixture bash "$RUN" 2 4 4 2 &&
+MODE=train bash "$RUN" 4 2 4 2
+~~~
+
+#### 8L8E，16 个设备，训练 EP 8
+
+~~~bash
+unset EP EDP_SHARD ENGRAM_ASSETS PREFLIGHT_ONLY DEEPSEEK_V41_HCPRE
+export HF_MODEL=/models/DeepSeek-V41-tiny-8L-8E/hf
+export VLLM_MODEL=/models/DeepSeek-V41-tiny-8L-8E/vllm
+export TRAIN_DATA=/data/gsm8k/train.parquet
+export LOG_DIR=/output/deepseek_v41/8l8e
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+export GLOBAL_PROMPTS=16 STEPS=3 DEEPSEEK_V41_RUNTIME=compat
+RUN=examples/gsm8k/scripts/run_deepseek_v41_parallel.sh
+
+PREFLIGHT_ONLY=1 bash "$RUN" 4 4 8 2 &&
+MODE=reload bash "$RUN" 4 4 8 2 &&
+MODE=reward_fixture bash "$RUN" 4 4 8 2 &&
+MODE=train bash "$RUN" 8 2 8 2
+~~~
+
+### 检查结果
+
+在同一终端查看本次日志。三个阶段应分别出现 `completed reload`、`completed reward_fixture`、`completed train`。
+
+~~~bash
+grep -hE 'completed |reload=0->1|rollout_log_probs_diff_mean|Failed to load weights|Traceback|Non-finite' "$LOG_DIR"/*.log
+~~~
+
+- **重载**。策略版本从 0 切换到 1，参数保持不变。各 rank 的贪心 token 应一致，LogP 最大绝对差不超过 `RELOAD_ATOL`（默认 0.01）。两种模型实测均为 0。
+- **人工奖励**。每个提示的 4 条回答按采样序号获得 0、1、2、3 分。每步应有 `reward/mean=1.5`、`train/advantage_min < 0 < train/advantage_max` 和有限且为正的 `train/gradient_norm`。此模式仅用于测试。
+- **两种训练模式**。每步 `training/log_probs_valid_tokens` 应为正，`training/rollout_log_probs_diff_mean` 应为有限值，`weight_sync/streaming_acked_buckets` 应等于正数 `weight_sync/streaming_bucket_count`。检查是否出现 NaN、权重加载失败或异常回溯。
+- **实测参考**。按有效 token 加权的三步训推 LogP MAE（人工奖励 / 真实奖励）为 4L4E 的 0.003667 / 0.003511 和 8L8E 的 0.004830 / 0.004710。采样会影响结果，这些值仅供对照。真实奖励均为零，本次仅验证流程，不证明收敛。
+
+### 4L4E 八卡并行配置
+
+八卡时先分别选择两端的 TP，再用 `DP = 8 / TP` 算出各自的 DP。下表每个单元格都给出了完整的四个参数。
+
+| 训练 DP | 训练 TP | 默认训练 EP | 推理 DP8、TP1 | 推理 DP4、TP2 |
+| ---: | ---: | ---: | :--- | :--- |
+| 8 | 1 | 1 | `8 1 8 1` | `8 1 4 2` |
+| 4 | 2 | 4 | `4 2 8 1` | `4 2 4 2` |
+| 2 | 4 | 4 | `2 4 8 1` | `2 4 4 2` |
+| 1 | 8 | 4 | `1 8 8 1` | `1 8 4 2` |
+
+在设置好上面的 4L4E 环境变量后，任选一条运行。无需修改 [YAML 配置](configs/deepseek_v41_tiny_gsm8k_8npu.yaml)。
+
+~~~bash
+# 训推并行相同，均为 DP4、TP2
+MODE=train STEPS=3 bash "$RUN" 4 2 4 2
+
+# 训推并行不同，训练 DP2、TP4，推理 DP4、TP2
+MODE=train STEPS=3 bash "$RUN" 2 4 4 2
+~~~
+
+- **推理 TP 限制**。当前模型只有 2 个 Engram 头，现有推理分片方式要求头数能被 TP 整除。因此 `2 4 4 2` 可用，反过来的 `4 2 2 4` 会在预检时失败。
+- **专家并行 EP**。启动脚本按训练 TP 自动选择表中的 EP。EP 使用同一组设备，不再乘入总卡数。训练 TP 大于 1 时需要 EP 大于 1，且 EP 必须整除 4 个路由专家。
+- **批量大小**。`GLOBAL_PROMPTS` 默认是 8，必须能被训练 DP 整除。例如训练 DP2 时，每组分到 4 条提示。比较不同拓扑时建议保持全局提示数不变。
+
+### 更换模型规模和镜像
+
+上表只适用于当前 4L4E 模型。更换模型时，把 `HF_MODEL` 和 `VLLM_MODEL` 指向同一策略的两份权重目录，
+先执行 `PREFLIGHT_ONLY=1 bash "$RUN" 4 2 4 2`。检查日志里的层数、专家数、EP 和运行模式。
+预检通过仅表示配置和文件准备成功。全量模型的显存需求、算子支持和训练精度仍需在目标硬件验证。
+
+- 训练 TP 为 1 时默认 EP 为 1，否则取总卡数与路由专家数的最大公约数。可用 `EP` 和 `EDP_SHARD` 覆盖。
+  当前训练方案要求 TP 大于 1 时 EP 也大于 1。词表大小能被 TP 整除时，启动器让 Hyper-Parallel 规划词嵌入和输出层的切分。
+- 推理启用 Engram 时，哈希列数为 `engram_n_heads × (engram_max_ngram_size - 1)`。
+  DP 组共享表时列数须能被推理 TP 整除。还要满足注意力头数和分组等约束。
+- 训练配置中的 `v41_model_mode=validation_crop` 默认使用 `compat`，保留旧 A3 镜像的 HcPre、路由、加载和退出适配。
+  只有镜像已修复 HcPre premix 时才可在兼容模式下使用 `DEEPSEEK_V41_HCPRE=native32`。
+- `v41_model_mode=full` 或未声明该字段时默认使用 `native`，直接使用镜像内的 vLLM 和 vLLM-Ascend。
+  已修复的镜像也可用 `DEEPSEEK_V41_RUNTIME=native` 对减层模型关闭兼容补丁。若旧减层模型缺少模式字段，需先核对导出配置，
+  切换 `DEEPSEEK_V41_RUNTIME` 不会改变模型的 Engram 布局。
+
+Engram 资源优先取 `ENGRAM_ASSETS`，其次取训练目录中的 `engram_assets.json`。缺省时由 Hyper-Parallel
+从推理目录的嵌套 `text_config` 重建，减层模型沿用导出的桶大小和对齐参数，全量模型使用 `released=True`。
+脚本在 `LOG_DIR/runtime` 生成临时配置并链接权重，仅 `compat` 会复制并修改 4 个镜像 Python 文件。
+正常退出后只保留日志和编译缓存。同一日志目录一次只运行一个任务。
+
 ## 50 步训练配方
 
 | 模型 | Native | Unified | 运行入口 |

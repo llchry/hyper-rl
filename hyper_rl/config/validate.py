@@ -32,6 +32,7 @@ from hyper_rl.rollout.topology import model_parallel_size
 from hyper_rl.weight_sync.config import resolve_weight_sync_config
 from hyper_rl.unified_execution.contract import validate_unified_config
 from hyper_rl.unified_execution.execution_plan import pik_row_options
+from hyper_rl.config.deepseek_v41 import validate_deepseek_v41_parallel
 from hyper_rl.config.schema import (
     AsyncTrainingConfig, ColocateAsyncConfig, _EXPECTED_TOP_LEVEL, _HCCL_MAX_PORT, _HCCL_MIN_PORT,
     _async_integer, _normalize_dtype_name, _optimizer_fp32_main_params, _positive_integer,
@@ -349,6 +350,11 @@ def _validate_model_scope(config: Mapping[str, Any], model: ModelRegistration) -
     """Validate checkpoint-specific RL boundaries before constructing roles."""
     _validate_router_replay(config, model)
     accelerator = required_mapping(required_mapping(config, "train"), "accelerator")
+    tp = int(accelerator.get("tp", 1))
+    if model.family == "deepseek_v41":
+        validate_deepseek_v41_parallel(config, model.weights_path)
+    elif tp not in (1, 2, 4):
+        raise ValueError(f"invalid topology for {model.family}: tp={tp}, expected TP1/TP2/TP4")
     if model.family == "qwen3":
         _validate_trainer_ep(accelerator)
         return
@@ -367,7 +373,8 @@ def _validate_model_scope(config: Mapping[str, Any], model: ModelRegistration) -
             raise ValueError(f"rollout.vllm.{name} must be a boolean")
     if vllm.get("enable_eplb", False):
         raise ValueError("Qwen3-MoE does not support enable_eplb")
-    _validate_moe_parallelism(accelerator, model)
+    if model.family != "deepseek_v41":
+        _validate_moe_parallelism(accelerator, model)
 
 
 def _validate_router_replay(config: Mapping[str, Any], model: ModelRegistration) -> None:

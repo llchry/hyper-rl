@@ -16,7 +16,6 @@
 # Local test doubles are not public APIs; the suite intentionally uses Torch CPU tensors.
 # pylint: disable=missing-public-docstring
 
-import math
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -25,16 +24,29 @@ import pytest
 import torch
 
 import hyper_rl.utils.monitoring.metrics as metrics_module
-from hyper_rl.data.contracts import ExperienceBatch, Trajectory
+from hyper_rl.data.contracts import Trajectory
 from hyper_rl.utils.monitoring.metrics import (
     ActorMetricAccumulator,
     ActorMicroBatchMetrics,
     CriticUpdateMetrics,
     build_training_metrics,
     enforce_learning_gate,
-    summarize_rollout,
-    summarize_training_diagnostics,
 )
+
+
+def test_diagnostics_gather_only_dp_peers(monkeypatch):
+    """Count each response once even when TP peers share tokens."""
+    group = object()
+    local = {"action_tokens": 8}
+
+    def gather(records, data, group=None):
+        assert group is mesh.group and len(records) == 2
+        records[:] = [data, {"action_tokens": 5}]
+
+    monkeypatch.setattr(metrics_module.dist, "all_gather_object", gather)
+    mesh = SimpleNamespace(rank_size=2, group=group)
+    assert metrics_module._gather_diagnostic_records(local, mesh) == [local, {"action_tokens": 5}]
+    assert metrics_module._gather_diagnostic_records(local, SimpleNamespace(rank_size=1, group=None)) == [local]
 
 
 def test_actor_metrics_aggregate_by_global_valid_tokens(
