@@ -1,14 +1,16 @@
 # DeepSeek V4.1 在昇腾上跑两步 GRPO 并验证训练 EP
 
-建议按表中顺序运行，前一个任务退出并释放设备后再启动下一个。每个场景单独从初始权重开始，默认跑两步。双机的两个命令共同启动一次训练。
+建议按表中顺序运行，前一个任务退出并释放设备后再启动下一个。四个 GRPO 场景各自从初始权重开始，默认跑两步。TC04 单独做数值对照。双机的两个命令共同启动一次训练。
 
 | 场景 | 权重 | 训练配置 | 本机 vLLM | 核心验收 |
 | --- | --- | --- | --- | --- |
-| `single` 单卡 | 已有 Tiny 4L4E | DP1、EP1 | DP1 | 验证单卡采样、奖励、更新与回灌。单卡无法验证跨卡专家通信 |
-| `eight` 单机八卡 | Flash 减层，保留 384 个路由专家 | DP8、EP4、EDP 分片 2 | DP8 | 两个四卡专家组，各 rank 负责每层 96 个路由专家 |
-| `dual` 双机各八卡 | 与八卡相同的 Flash 减层权重 | DP16、EP16、EDP 分片 1 | 每台 DP8 | 同一专家组横跨两台主机，各 rank 负责每层 24 个路由专家 |
+| TC01 `single` 单卡 | 已有 Tiny 4L4E | DP1、EP1 | DP1 | 验证单卡采样、奖励、更新与回灌。单卡无法验证跨卡专家通信 |
+| TC02 `eight` 单机八卡 | Flash 2L16E | DP8、EP4、EDP 分片 2 | DP8 | 两个四卡专家组，各 rank 负责每层 4 个路由专家 |
+| TC03 `dual` 双机各八卡 | Flash 2L16E | DP16、EP16、EDP 分片 1 | 每台 DP8 | 同一专家组横跨两台主机，各 rank 负责每层 1 个路由专家 |
+| TC04 `parity` 单机八卡 | Flash 2L16E | DP8、EP1 对 EP8 | 无采样 | 固定输入下的 logits、NLL 和梯度，EP8 每卡每层 2 个专家 |
+| TC05 `deep` 单机八卡，可选 | Flash 4L8E | DP8、EP8 | DP8 | 每卡每层 1 个路由专家，连续四层路由和反向传播 |
 
-所有场景训练和推理均用 TP1。EP 复用训练设备。每个 rank 每步取一个问题，每题采样两条回复，使用 GSM8K 真实奖励、参考模型、GRPO 反向传播和优化器。每步用 `full_gather` 发布策略并回读 vLLM 版本。这里验证训练 EP，vLLM 侧 `enable_expert_parallel=false`。默认关闭评估及最终 checkpoint，保留日志、配置和指标。两步只能验收短流程，不能证明收敛或原始全层模型可运行。
+GRPO 场景训练和推理均用 TP1。EP 复用训练设备。每个 rank 每步取一个问题，每题采样两条回复，使用 GSM8K 真实奖励、参考模型、GRPO 反向传播和优化器。每步用 `full_gather` 发布策略并回读 vLLM 版本。这里验证训练 EP，vLLM 侧 `enable_expert_parallel=false`。默认关闭评估及最终 checkpoint，保留日志、配置和指标。两步只能验收短流程，不能证明收敛或原始全层模型可运行。
 
 ## 1. 每台机器准备一次
 
@@ -28,7 +30,7 @@ python -c 'import torch, torch_npu, hyper_parallel, vllm, vllm_ascend, pyarrow, 
 ~~~bash
 export RL_ST_DATA=/data/gsm8k
 export RL_ST_RESULT_ROOT=/data/results/v41
-export DS_EP_CROP=/models/crops/flash-1l-384e
+export DS_EP_CROP=/models/crops/flash-2l16e
 export DEEPSEEK_V41_RUNTIME=compat
 unset EP EDP_SHARD ENGRAM_ASSETS DEEPSEEK_V41_HCPRE VLLM_PLUGINS
 mkdir -p "$RL_ST_RESULT_ROOT"
@@ -59,20 +61,23 @@ bash scripts/run_deepseek_v41_rl.sh single --run-id tiny01 --summary
 
 ## 3. 单机八卡 Flash
 
-由原始 Flash 复合权重生成只保留第 0 层的文本模型。保留隐藏维度、专家宽度、共享专家、路由专家数和 top-k。脚本借助 HyperParallel 生成训练索引并导出供原生 vLLM 加载的权重。无需手工切成 8 或 16 份。原模型、输出目录和日志目录要相互独立。已有同格式的裁剪产物时跳过 `prepare`。
+TC02、TC03 和 TC04 共用一份 2L16E。保留前两层、每层编号 0 到 15 的专家及对应路由权重和偏置。保留隐藏维度、专家宽度、共享专家和原始 top-k，去掉 Engram 表及其投影。脚本借助 HyperParallel 反量化选中的权重，训练和 vLLM 共用同一份导出分片。无需手工切成 8 或 16 份。原模型、输出目录和日志目录要相互独立。已有同格式的裁剪产物时跳过 `prepare`。
 
 ~~~bash
 unset ENGRAM_ASSETS
 export RL_ST_DEVICES=0,1,2,3,4,5,6,7
 export SOURCE=/models/DeepSeek-V4.1-Flash
-bash scripts/run_deepseek_v41_ep.sh prepare --source "$SOURCE" --layers 1
+bash scripts/run_deepseek_v41_ep.sh prepare --source "$SOURCE" --profile 2l16e
+cat "$DS_EP_CROP/crop.json"
 ls "$DS_EP_CROP"/{actor,vllm,crop.json}
 bash scripts/run_deepseek_v41_rl.sh eight --run-id flash08 --check
 bash scripts/run_deepseek_v41_rl.sh eight --run-id flash08 --steps 2
 bash scripts/run_deepseek_v41_rl.sh eight --run-id flash08 --summary
 ~~~
 
-不要加 `--actor-only`。训练索引依赖原始分片，保留源目录与链接。若改为更多层且包含 Engram，准备时加 `--engram-assets /path/to/engram_assets.json`。推理 DP8 每卡需要容纳一份减层模型。预留主机内存、显存及导出空间，实际峰值以目标机为准。
+默认 `prepare` 使用 `2l16e`。两个精简规格都不能传 `--actor-only` 或 `--engram-assets`。已有 1L384E 的目录需换新路径重新准备。显式 `--layers 1` 仍可用于原有全专家用例。保留原模型目录和符号链接，预检会读取原始配置。裁剪改变了路由候选和模型能力，测试只覆盖裁剪版本。
+
+`crop.json` 的 `weight_bytes` 是单份实际张量字节数。按原始维度估计 2L16E 约 5.6 GB，4L8E 约 6.2 GB。导出和启动预检按十进制 8 GB 限制权重。TP1 下每个推理副本仍需完整权重。优化器、激活、KV 缓存及通信缓冲会额外占用内存，权重通过预检不保证训练峰值低于 8 GB。
 
 ## 4. 双机十六卡 Flash
 
@@ -138,7 +143,7 @@ tar -C "$RL_ST_RESULT_ROOT/dual" -czf "$RL_ST_RESULT_ROOT/$JOB.tar.gz" "$JOB"
 ~~~
 
 - 每步都需有生成 token、有效训练 token、优化器更新、正学习率、有限指标和有效的采样概率差异统计。权重桶数、确认数、释放数应一致。两步 `sampled_version → served_version` 应依次为 `0 → 1`、`1 → 2`。
-- EP4 和 EP16 逐步验收每组每层的路由与专家反传。双机还要看到 `cross_node_ep=true`、两台主机和 24 个本地路由专家。EP1 的 `training_ep=false` 是预期结果。
+- EP4、EP8 和 EP16 逐步验收每组每层的路由与专家反传。双机还要看到 `cross_node_ep=true`、两台主机和每卡每层 1 个本地路由专家。EP1 的 `training_ep=false` 是预期结果。
 - `PASS` 表示训练闭环通过。另看 `train/gradient_norm`、`reward/mean`、`reward/std` 和 `reward/zero_std_groups`。同题两条回复同分可能导致优势全零。若需要把至少一步正梯度作为硬条件，给训练命令和汇总命令加 `--strict-grad`。双机两端要一致。梯度全零时可多跑几步检查奖励分布。
 - 失败时先看 `failure.log` 和最先报错的 rank 的 `stderr.log`。双机卡在启动阶段时检查节点 0 地址、两个节点的 rank、网卡、端口和 HCCL。显存不足时检查是否保留了多余层、旧进程及 vLLM 副本。强制中断后可能仍显示 `RUNNING`，不能计为通过。
 
@@ -164,7 +169,7 @@ PY
 
 ## 7. 同一份 Flash 做 EP1 与 EP8 数值对照
 
-这是额外的单机八卡计算正确性检查。先按第 3 节准备同一份只读减层权重和原始数据。两个进程组依次在同一台八卡设备上跑，保持 DP8、TP1、种子、样本顺序和初始权重不变，仅改变专家并行度。不要用单卡 Tiny 的结果做参照。安排独立的可写结果空间。EP1 会保留 FP32 梯度和 logits 二进制，梯度文件约占有梯度参数总数乘 4 字节，建议单层预留至少 100 GB。每次还原一个完整参数梯度，峰值显存可能高于训练。目录中包含敏感的模型衍生数据，请控制访问范围。
+这是额外的单机八卡计算正确性检查。先按第 3 节准备同一份只读减层权重和原始数据。两个进程组依次在同一台八卡设备上跑，保持 DP8、TP1、种子、样本顺序和初始权重不变，仅改变专家并行度。不要用单卡 Tiny 的结果做参照。安排独立的可写结果空间。EP1 会保留 FP32 梯度和 logits 二进制，梯度文件约占有梯度参数总数乘 4 字节，建议 2L16E 为对照结果额外预留 30 GB。每次还原一个完整参数梯度，峰值显存可能高于训练。目录中包含敏感的模型衍生数据，请控制访问范围。
 
 ~~~bash
 unset ENGRAM_ASSETS
@@ -184,13 +189,32 @@ bash scripts/run_deepseek_v41_ep.sh parity
 
 相对 L2 以 EP1 为基准。阈值是本用例建议的初始筛查值，尚未在目标设备上标定。若超限，先检查输入哈希、每层路由、首个超限的梯度张量，再用相同设置重复 EP1 评估运行间波动。
 
-## 8. 代码和复查入口
+## 8. TC05 可选的单机八卡四层训练
 
-[启动脚本](../scripts/run_deepseek_v41_rl.sh) 调用[场景配置与验收](../tests/st/deepseek_v41_rl.py)。[分布式 worker](../tests/st/_deepseek_v41_rl_worker.py) 复用同步训练器。[三个系统用例](../tests/st/test_deepseek_v41_rl.py) 也可通过 `DS_RL_CASE=single|eight|dual` 选定后用 pytest 启动。双机 pytest 额外设置 `DS_RL_NODE_RANK`、`DS_RL_MASTER_ADDR` 和 `DS_RL_RUN_ID`。脚本和 pytest 是同一组测试的两个入口，只用一个即可。
+在原始 Flash 上另导出前四层，每层选前 8 个路由专家。子 shell 内临时修改路径，退出后仍使用主用例的 2L16E。已准备好 4L8E 时跳过 prepare。
+
+~~~bash
+(
+  set -e
+  unset ENGRAM_ASSETS
+  export RL_ST_DEVICES=0,1,2,3,4,5,6,7
+  export DS_EP_CROP=/models/crops/flash-4l8e
+  bash scripts/run_deepseek_v41_ep.sh prepare --source "$SOURCE" --profile 4l8e
+  bash scripts/run_deepseek_v41_rl.sh deep --run-id deep08 --check
+  bash scripts/run_deepseek_v41_rl.sh deep --run-id deep08 --steps 2
+  bash scripts/run_deepseek_v41_rl.sh deep --run-id deep08 --summary
+)
+~~~
+
+查看 `$RL_ST_RESULT_ROOT/deep/deep08/` 下每一步的四层专家形状、反向计数和通信量。4L8E 不能用于双机 EP16。
+
+## 9. 代码和复查入口
+
+[启动脚本](../scripts/run_deepseek_v41_rl.sh) 调用[场景配置与验收](../tests/st/deepseek_v41_rl.py)。[分布式 worker](../tests/st/_deepseek_v41_rl_worker.py) 复用同步训练器。[四个 GRPO 用例](../tests/st/test_deepseek_v41_rl.py) 也可通过 `DS_RL_CASE=single|eight|dual|deep` 选定后用 pytest 启动。双机 pytest 额外设置 `DS_RL_NODE_RANK`、`DS_RL_MASTER_ADDR` 和 `DS_RL_RUN_ID`。脚本和 pytest 是同一组测试的两个入口，只用一个即可。
 
 ~~~bash
 python -m pytest -q tests/ut/utils/deepseek_v41_rl_checks.py tests/ut/utils/deepseek_v41_ep_checks.py \
   tests/ut/weight_sync/test_node_rollout.py tests/ut/trainer/test_deepseek_v41_parallel.py
 ~~~
 
-以上单元测试只验证配置、通信控制逻辑和结果判定。目标机的实际 HCCL、采样、反向传播和权重同步以三组运行目录为准。
+以上单元测试只验证配置、通信控制逻辑和结果判定。目标机的实际 HCCL、采样、反向传播和权重同步以实际运行目录为准。

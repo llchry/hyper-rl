@@ -38,7 +38,8 @@ def _setup(monkeypatch: pytest.MonkeyPatch, *, rollout: bool) -> tuple:
     root = Path(os.environ["DS_EP_CROP"]).resolve()
     data = Path(os.environ["RL_ST_DATA"]).resolve()
     ep = int(os.environ.get("DS_EP", "4"))
-    actor = preflight(root, data, ep, rollout=rollout)
+    profile = "2l16e" if os.getenv("DS_EP_PARITY") == "1" else None
+    actor = preflight(root, data, ep, rollout=rollout, profile=profile)
     devices = [int(value) for value in os.environ["RL_ST_DEVICES"].split(",")]
     require(len(devices) == len(set(devices)) == CASE.world and min(devices) >= 0, "Allocate eight distinct NPUs")
     monkeypatch.setenv("RL_ST_BACKEND", "host")

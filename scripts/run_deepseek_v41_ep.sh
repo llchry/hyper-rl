@@ -76,7 +76,8 @@ PY
     rl-ep) export DS_VLLM_EP=1; target="$test_file::test_deepseek_v41_ep_grpo" ;;
     both) target="$test_file" ;;
     *)
-        echo 'Usage: bash scripts/run_deepseek_v41_ep.sh prepare --source DIR [--layers 1] [--actor-only]'
+        echo 'Usage: bash scripts/run_deepseek_v41_ep.sh prepare --source DIR [--profile 2l16e|4l8e]'
+        echo '       bash scripts/run_deepseek_v41_ep.sh prepare --source DIR --layers N [--actor-only]'
         echo '       bash scripts/run_deepseek_v41_ep.sh doctor|check|compare|parity|rl|rl-ep|both'
         exit 2
         ;;

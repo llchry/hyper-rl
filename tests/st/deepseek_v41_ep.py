@@ -28,6 +28,8 @@ from .st_evidence import _validate_step_row, metrics, read_json, require
 
 ARCH = "DeepseekV41ForCausalLM"
 INDEX = "model.safetensors.index.json"
+PROFILES = {"2l16e": (2, 16), "4l8e": (4, 8)}
+MAX_BYTES = 8_000_000_000
 CASE = Case("deepseek-v41-ep", family="deepseek_v41", dp_shard=8)
 BASE = EXAMPLES / "gsm8k/configs/deepseek_v41_tiny_gsm8k_8npu.yaml"
 
@@ -56,23 +58,60 @@ def _checkpoint(path: Path) -> dict:
     return config
 
 
+def _check_compact(folder: Path, text: dict, manifest: dict) -> None:
+    """Reject stale full-size crops and mismatched router or expert tensors before torchrun."""
+    from safetensors import safe_open
+
+    index = read_json(folder / INDEX)
+    weights = index["weight_map"]
+    layers, experts = PROFILES[manifest["profile"]]
+    require(not text.get("engram_layer_ids") and not text.get("v41_engram_layer_ids")
+            and not any(".engram." in key for key in weights), "Compact crops cannot include Engram")
+    require(index["metadata"]["total_size"] == manifest["weight_bytes"] <= MAX_BYTES,
+            "Invalid compact weight size or over 8 GB")
+    files = set(weights.values())
+    require(files == {path.name for path in folder.glob("*.safetensors")}, "Unexpected checkpoint shards")
+    require(sum((folder / name).stat().st_size for name in files) <= MAX_BYTES, "Checkpoint exceeds 8 GB")
+    expected = {f"layers.{i}.ffn.experts.{j}.w{p}.weight" for i in range(layers)
+                for j in range(experts) for p in (1, 2, 3)}
+    require({key for key in weights if ".ffn.experts." in key} == expected, "Wrong routed expert IDs")
+    for i in range(layers):
+        for name, shape in (("weight", [experts, text["hidden_size"]]), ("bias", [experts])):
+            key = f"layers.{i}.ffn.gate.{name}"
+            with safe_open(str(folder / weights[key]), framework="np") as handle:
+                require(handle.get_slice(key).get_shape() == shape, f"Wrong router shape for {key}")
+
+
 def preflight(root: Path, data: Path, ep: int, *, rollout: bool, world: int = CASE.world,
-              answer_column: str = "answer") -> dict:
+              answer_column: str = "answer", profile: str | None = None) -> dict:
     """Validate crop provenance and the raw train split before launching torchrun."""
     manifest = read_json(root / "crop.json")
     original = read_json(Path(manifest["source"]) / "config.json")["text_config"]
     actor = _checkpoint(root / "actor")
+    if profile:
+        require(manifest.get("profile") == profile, f"Expected {profile}, prepare a new DS_EP_CROP")
+    if manifest.get("profile"):
+        layers, experts = PROFILES[manifest["profile"]]
+        require(original["n_routed_experts"] == 384 and (manifest["layers"], manifest["experts"]) == (layers, experts),
+                "Invalid Flash profile")
+        original = dict(original, n_routed_experts=experts)
+        _check_compact(root / "actor", actor, manifest)
     check_dimensions(actor, original, manifest["layers"])
     require(0 < manifest["layers"] < original["num_hidden_layers"], "Expected a strict prefix")
     require(ep in (2, 4, 8, 16) and world % ep == 0 and actor["n_routed_experts"] % ep == 0,
-            "DS_EP must divide the training world and the original expert count")
+            "DS_EP must divide the training world and the retained expert count")
     if rollout:
         native = _checkpoint(root / "vllm")["text_config"]
         check_dimensions(native, original, manifest["layers"])
+        if manifest.get("profile"):
+            _check_compact(root / "vllm", native, manifest)
+            require(read_json(root / "actor" / INDEX) == read_json(root / "vllm" / INDEX), "Weight indices differ")
         require((root / "actor/tokenizer.json").read_bytes() == (root / "vllm/tokenizer.json").read_bytes(),
                 "Actor and vLLM tokenizer mismatch")
     parquet = pq.ParquetFile(data / "train.parquet")
     names = parquet.schema_arrow.names
+    if answer_column == "answer" and "answer" not in names and "ansower" in names:
+        answer_column = "ansower"
     require({"question", answer_column}.issubset(names),
             f"Need original question/{answer_column} columns, found {names}")
     require(parquet.metadata.num_rows >= 2 * world, f"Need at least {2 * world} training rows")
@@ -86,6 +125,10 @@ def recipe(root: Path, data: Path, output: Path, ep: int, port: int, *, rollout:
     config["model"].update(weights_path=actor, tokenizer_path=actor)
     config["data"].update(train_path=str(data / "train.parquet"), test_path=str(data / "test.parquet"),
                           max_train_samples=2 * CASE.world, shuffle=False)
+    if (data / "train.parquet").is_file():
+        columns = pq.ParquetFile(data / "train.parquet").schema_arrow.names
+        if "answer" not in columns and "ansower" in columns:
+            config["data"]["answer_column"] = "ansower"
     config["evaluation"]["enabled"] = False
     config["logging"].update(experiment_name=f"deepseek-v41-ep{ep}", log_samples=0)
     config["logging"]["wandb"]["directory"] = str(output / "wandb")

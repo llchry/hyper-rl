@@ -15,12 +15,14 @@
 """CPU checks for the three opt-in GRPO launches and their evidence gates."""
 
 from pathlib import Path
+import shutil
 from types import SimpleNamespace
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import torch
+from safetensors.torch import load_file, save_file
 
 from hyper_rl.algorithm import build_algorithm
 from hyper_rl.config.limits import resolve_vllm_automatic_limits
@@ -28,15 +30,63 @@ from hyper_rl.config.resolve import build_runtime_config
 from hyper_rl.config.validate import validate_config
 from tests.st import deepseek_v41_rl as rl
 from tests.st import _deepseek_v41_rl_worker as worker
+from tests.st import _deepseek_v41_crop as crop
 from tests.ut.utils.deepseek_v41_ep_checks import _inputs
 
 
-@pytest.mark.parametrize("name,world,ep,edp", [("single", 1, 1, 1), ("eight", 8, 4, 2), ("dual", 16, 16, 1)])
+def _compact_pair(root, profile, monkeypatch):
+    """Exercise the real shard writer with small tensors and a minimal config builder."""
+    layers, experts = crop.PROFILES[profile]
+    text = rl.read_json(root / "config.json")["text_config"]
+    text.update(hidden_size=8, engram_layer_ids=[1], engram_num_embeddings=[3], compress_ratios=[0] * 40,
+                kv_source_layer_ids=[], index_source_layer_ids=[], candidate_source_layer_id=-1)
+    original = {"text_config": text, "architectures": [rl.ARCH], "model_type": "deepseek_v41"}
+    rl.save_json(root / "config.json", original)
+    (root / "tokenizer.json").write_text("{}")
+    tensors = {key: torch.ones(2) for key in ("embed.weight", "norm.weight", "head.weight",
+                                             "layers.1.engram.embed.weight")}
+    for i in range(layers):
+        prefix = f"layers.{i}.ffn."
+        tensors[prefix + "gate.weight"] = torch.arange(384.0)[:, None].repeat(1, 8)
+        tensors[prefix + "gate.bias"] = torch.arange(384.0)
+        for j in range(experts + 1):
+            for p in (1, 2, 3):
+                tensors[prefix + f"experts.{j}.w{p}.weight"] = torch.full((2, 2), float(j))
+    save_file(tensors, str(root / "source.safetensors"))
+    rl.save_json(root / crop.INDEX, {"weight_map": dict.fromkeys(tensors, "source.safetensors")})
+
+    def build(model, actor, **kwargs):
+        actor.mkdir()
+        config = dict(model["text_config"], num_hidden_layers=kwargs["text_layers"], architectures=[rl.ARCH],
+                      model_type="deepseek_v4", compress_ratios=[0] * layers)
+        rl.save_json(actor / "config.json", config)
+
+    target = root / profile
+    with monkeypatch.context() as patch:
+        patch.setattr(crop, "build_layer_cropped_config", build)
+        patch.setattr(Path, "symlink_to", lambda self, dest: shutil.copyfile(dest, self))
+        crop._compact(root, target, original, profile)
+    for role in ("actor", "vllm"):
+        state = load_file(str(next((target / role).glob("*.safetensors"))))
+        assert not any(".engram." in name for name in state)
+        for i in range(layers):
+            gate = f"layers.{i}.ffn.gate."
+            for key in ("weight", "bias"):
+                torch.testing.assert_close(state[gate + key], tensors[gate + key][:experts])
+    return target
+
+
+@pytest.mark.parametrize("name,world,ep,edp", [
+    ("single", 1, 1, 1), ("eight", 8, 4, 2), ("dual", 16, 16, 1), ("deep", 8, 8, 1),
+])
 def test_matrix_recipe(tmp_path, monkeypatch, name, world, ep, edp):
     """Validate each exact recipe using the production training, model and rollout checks."""
     _inputs(tmp_path)
     monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: SimpleNamespace(type="npu"))
-    monkeypatch.setenv("DS_EP_CROP", str(tmp_path))
+    monkeypatch.delenv("ENGRAM_ASSETS", raising=False)
+    if world > 1:
+        profile = "4l8e" if name == "deep" else "2l16e"
+        monkeypatch.setenv("DS_EP_CROP", str(_compact_pair(tmp_path, profile, monkeypatch)))
     for key, role in (("TINY_HF", "actor"), ("TINY_VLLM", "vllm")):
         folder = tmp_path / role
         monkeypatch.setenv(key, str(folder))
@@ -56,6 +106,9 @@ def test_matrix_recipe(tmp_path, monkeypatch, name, world, ep, edp):
     validate_config(resolve_vllm_automatic_limits(config), build_algorithm(config["algorithm"]))
     runtime = build_runtime_config(config)
     assert runtime.accelerator.ep_size == ep
+    if world > 1:
+        assert (contract["layers"], contract["experts"]) == crop.PROFILES[profile]
+        assert 0 < contract["weight_bytes"] <= crop.MAX_BYTES
     assert runtime.fsdp_config.edp_shard_size == edp
     assert config["data"]["max_train_samples"] == 2 * world
     assert config["data"]["answer_column"] == contract["answer_column"] == answer
@@ -73,6 +126,27 @@ def test_matrix_recipe(tmp_path, monkeypatch, name, world, ep, edp):
             validate_config(resolve_vllm_automatic_limits(config), build_algorithm(config["algorithm"]))
 
 
+def test_export_budget(tmp_path, monkeypatch):
+    """Stop an oversize conversion before writing a success manifest."""
+    _inputs(tmp_path)
+    monkeypatch.setattr(crop, "MAX_BYTES", 64)
+    with pytest.raises(ValueError, match="exceeds"):
+        _compact_pair(tmp_path, "2l16e", monkeypatch)
+    assert not (tmp_path / "2l16e/crop.json").exists()
+
+
+def test_compact_guards(tmp_path, monkeypatch):
+    """Reject the wrong crop and oversize checkpoints even for parity-only runs."""
+    _inputs(tmp_path)
+    root = _compact_pair(tmp_path, "4l8e", monkeypatch)
+    with pytest.raises(AssertionError, match="Expected 2l16e"):
+        rl.preflight(root, tmp_path, 8, rollout=False, profile="2l16e")
+    manifest = rl.read_json(root / "crop.json")
+    rl.save_json(root / "crop.json", dict(manifest, weight_bytes=crop.MAX_BYTES + 1))
+    with pytest.raises(AssertionError, match="8 GB"):
+        rl.preflight(root, tmp_path, 8, rollout=False, profile="4l8e")
+
+
 def _record(step, rank):
     metrics = {"train/global_step": step, "policy/version": step, "train/optimizer_steps": 1,
                "train/total_loss": 0, "train/learning_rate": 1e-5, "train/gradient_norm": 1,
@@ -87,14 +161,15 @@ def _record(step, rank):
             "served_version": step, "metrics": metrics,
             "traffic": {phase: {"calls": 2, "sent": [1] * 16, "received": [1] * 16}
                         for phase in ("forward", "backward")},
-            "layers": {"mlp": {"experts": 24, "calls": 3, "rows": 10, "backward": 1,
-                               "local_weights": {"gate_up_proj": [24, 4, 2], "down_proj": [24, 2, 2]}}}}
+            "layers": {key: {"experts": 1, "calls": 3, "rows": 10, "backward": 1,
+                             "local_weights": {"gate_up_proj": [1, 4, 2], "down_proj": [1, 2, 2]}}
+                       for key in ("mlp", "mlp2")}}
 
 
 @pytest.mark.parametrize("fault", ["none", "same_host", "stale", "missing_update", "backward", "second_node"])
 def test_dual_evidence(tmp_path: Path, fault: str):
     """Require two distinct hosts, routing every step, publication and normal exit."""
-    contract = {"topology": rl.asdict(rl.CASES["dual"]), "steps": 2, "layers": 1, "experts": 384}
+    contract = {"topology": rl.asdict(rl.CASES["dual"]), "steps": 2, "layers": 2, "experts": 16}
     for rank in range(8, 16):
         rl.save_json(tmp_path / f"rank-{rank}.json",
                      {"rank": rank, "finished": fault != "second_node" or rank != 15, "steps": 2})
@@ -114,7 +189,7 @@ def test_dual_evidence(tmp_path: Path, fault: str):
         rl.save_json(tmp_path / f"step-{step}.json", {"ranks": ranks})
     if fault == "none":
         result = rl.verify(tmp_path, contract, 1)
-        assert result["cross_node_ep"] and result["experts_per_rank"] == 24
+        assert result["cross_node_ep"] and result["experts_per_rank"] == 1
         assert result["nonzero_gradient"] and result["steps"] == result["policy_version"] == 2
     else:
         with pytest.raises(AssertionError, match="hosts|version|backward|completion"):
@@ -128,7 +203,7 @@ def test_two_host_archive(tmp_path):
         output = path / f"run-node{node}"
         output.mkdir(parents=True)
         rl.save_json(output / "contract.json", {"case": "dual", "run_id": "job", "revision": "test",
-                     "topology": rl.asdict(rl.CASES["dual"]), "steps": 2, "layers": 1, "experts": 384})
+                     "topology": rl.asdict(rl.CASES["dual"]), "steps": 2, "layers": 2, "experts": 16})
         rl.save_json(output / "result.json", {"run_id": "job", "status": "PASS", "host": f"node{node}", "node": node})
         for rank in range(node * 8, (node + 1) * 8):
             rl.save_json(output / f"rank-{rank}.json", {"rank": rank, "finished": True, "steps": 2})
@@ -210,9 +285,10 @@ def test_parity_decision(tmp_path, fault):
                        input_sha256=str(rank), tokens=2, log_probs=[-1.0], logit_shape=[1, 2, 10],
                        logits={"relative_l2": 0.2 if fault == "logits" else 0},
                        nll=1.1 if ep == 8 and fault == "nll" else 1.0)
-            row["layers"]["mlp"]["rows"] = 12
+            for stats in row["layers"].values():
+                stats.update(rows=12, experts=2, local_weights={"gate_up_proj": [2, 4, 2], "down_proj": [2, 2, 2]})
             rl.save_json(folder / f"rank{rank}.json", row)
-    actor = {"num_hidden_layers": 1, "n_routed_experts": 192, "num_experts_per_tok": 6}
+    actor = {"num_hidden_layers": 2, "n_routed_experts": 16, "num_experts_per_tok": 6}
     if fault == "ok":
         check_parity(tmp_path, actor)
         assert rl.read_json(tmp_path / "parity.json")["passed"]

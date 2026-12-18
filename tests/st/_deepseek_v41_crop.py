@@ -22,6 +22,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 
 from hyper_parallel.components.checkpoint.quantized_hf_storage import (
     build_quantized_hf_reader,
@@ -35,7 +36,7 @@ from hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model import 
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from .deepseek_v41_ep import ARCH, INDEX, check_dimensions, read_json, save_json
+from .deepseek_v41_ep import ARCH, INDEX, MAX_BYTES, PROFILES, check_dimensions, read_json, save_json
 
 
 def _select(weights: dict, layers: int, experts: int) -> dict:
@@ -81,7 +82,7 @@ def _native_config(original: dict, layers: int) -> dict:
     return config
 
 
-def _export_native(actor: Path, native: Path, selected: dict) -> None:
+def _export_native(actor: Path, native: Path, selected: dict, *, router: tuple | None = None) -> int:
     """Write only retained tensors. Native loaders may enumerate entire physical shards."""
     reader = build_quantized_hf_reader(actor)
     logical = reader.load_metadata().state_dict_metadata if reader is not None else None
@@ -106,9 +107,17 @@ def _export_native(actor: Path, native: Path, selected: dict) -> None:
                     tensor = reader.read_region(key, (0, 0), tuple(logical[key].size))
                 else:
                     tensor = handle.get_tensor(key)
+                if router and ".ffn.gate." in key:
+                    original, retained, width = router
+                    expected = {"weight": (original, width), "bias": (original,)}
+                    if tuple(tensor.shape) != expected.get(key.rsplit(".", 1)[-1]):
+                        raise ValueError(f"Unexpected router tensor {key}: {tensor.shape}")
+                    tensor = tensor[:retained].clone()
                 tensors[key] = tensor.contiguous()
                 pending += tensor.nbytes
                 size += tensor.nbytes
+                if router and size > MAX_BYTES:
+                    raise ValueError(f"Export exceeds {MAX_BYTES} bytes at {key}")
                 if pending >= 1024 ** 3:
                     flush()
                     pending = 0
@@ -117,12 +126,59 @@ def _export_native(actor: Path, native: Path, selected: dict) -> None:
     if not weight_map:
         raise ValueError("No native weights were exported")
     save_json(native / INDEX, {"metadata": {"total_size": size}, "weight_map": weight_map})
+    return size
+
+
+def _compact(source: Path, output: Path, original: dict, profile: str) -> None:
+    """Select matching expert and gate prefixes before materializing one shared checkpoint."""
+    layers, experts = PROFILES[profile]
+    model = deepcopy(original)
+    text = model["text_config"]
+    released = text["n_routed_experts"]
+    if released != 384 or not 0 < text["num_experts_per_tok"] <= experts:
+        raise ValueError("Expected 384-expert Flash with a compatible top-k")
+    text.update(n_routed_experts=experts, engram_layer_ids=[], engram_num_embeddings=[])
+    model.pop("quantization_config", None)
+    selected = _select(read_json(source / INDEX)["weight_map"], layers, experts)
+    for key in list(selected):
+        match = re.search(r"\.ffn\.experts\.(\d+)\.", key)
+        if ".engram." in key or (match and int(match[1]) >= experts):
+            del selected[key]
+    for layer in range(layers):
+        for suffix in ("weight", "bias"):
+            key = f"layers.{layer}.ffn.gate.{suffix}"
+            if key not in selected:
+                raise ValueError(f"Missing router tensor {key}")
+    actor, native = output / "actor", output / "vllm"
+    output.mkdir(parents=True, exist_ok=False)
+    build_layer_cropped_config(model, actor, text_layers=layers, vision_layers=0)
+    check_dimensions(read_json(actor / "config.json"), text, layers)
+    native.mkdir()
+    save_json(native / "config.json", _native_config(model, layers))
+    with TemporaryDirectory(dir=output) as staging:
+        view = Path(staging)
+        save_json(view / "config.json", original)
+        _write_hf_crop_index(source, view, selected, original.get("quantization_config"))
+        size = _export_native(view, actor, selected, router=(released, experts, text["hidden_size"]))
+    if sum(shard.stat().st_size for shard in actor.glob("*.safetensors")) > MAX_BYTES:
+        raise ValueError("Exported weights including safetensors headers exceed 8 GB")
+    for shard in actor.glob("*.safetensors"):
+        (native / shard.name).symlink_to(shard.resolve())
+    save_json(native / INDEX, read_json(actor / INDEX))
+    for folder in (actor, native):
+        _link_assets(source, folder)
+    manifest = {"source": str(source), "layers": layers, "experts": experts, "profile": profile,
+                "original_layers": text["num_hidden_layers"], "original_experts": released,
+                "top_k": text["num_experts_per_tok"], "engram": False, "weight_bytes": size,
+                "actor_only": False, "selected_tensors": len(selected)}
+    save_json(output / "crop.json", manifest)
+    print(f"Prepared {output} {manifest}", flush=True)
 
 
 def _link_assets(source: Path, destination: Path) -> None:
     """Share the released tokenizer and compressed token map without copying weights."""
     for asset in source.iterdir():
-        if (asset.is_file() and asset.name not in ("config.json", INDEX)
+        if (asset.is_file() and asset.name not in ("config.json", INDEX, "engram_assets.json")
                 and not re.search(r"\.(safetensors|bin|pt|pth|py)$", asset.name)
                 and not (destination / asset.name).exists()):
             (destination / asset.name).symlink_to(asset.resolve())
@@ -133,7 +189,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--layers", type=int, default=1)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--profile", choices=PROFILES, help="Expert prefix without Engram (default 2l16e)")
+    selection.add_argument("--layers", type=int, help="Legacy prefix retaining every expert")
     parser.add_argument("--engram-assets", type=Path)
     parser.add_argument("--actor-only", action="store_true", help="Skip native rollout export")
     args = parser.parse_args()
@@ -144,13 +202,18 @@ def main() -> None:
     if original.get("model_type") != "deepseek_v41" or ARCH not in original.get("architectures", []):
         parser.error("Expected the original composite DeepSeek-V4.1 checkpoint")
     text = original["text_config"]
+    quantization = original.get("quantization_config")
+    if quantization:
+        validate_quantization_config(quantization)
+    if args.layers is None:
+        if args.actor_only or args.engram_assets:
+            parser.error("Compact profiles export both roles without Engram. Use --layers for legacy crops.")
+        _compact(source, output, original, args.profile or "2l16e")
+        return
     if not 1 <= args.layers < text["num_hidden_layers"]:
         parser.error("Select a nonempty, strictly shorter decoder prefix")
     if any(layer < args.layers for layer in text["engram_layer_ids"]) and not args.engram_assets:
         parser.error("Retained Engram layers require --engram-assets from this release")
-    quantization = original.get("quantization_config")
-    if quantization:
-        validate_quantization_config(quantization)
     selected = _select(read_json(source / INDEX)["weight_map"], args.layers, text["n_routed_experts"])
     actor, native = output / "actor", output / "vllm"
     output.mkdir(parents=True, exist_ok=False)

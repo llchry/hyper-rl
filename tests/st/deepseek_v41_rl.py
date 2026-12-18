@@ -56,7 +56,8 @@ class Scenario:
         return self.nodes * self.local
 
 
-CASES = {"single": Scenario(1, 1, 1), "eight": Scenario(1, 8, 4), "dual": Scenario(2, 8, 16)}
+CASES = {"single": Scenario(1, 1, 1), "eight": Scenario(1, 8, 4), "dual": Scenario(2, 8, 16),
+         "deep": Scenario(1, 8, 8)}
 
 
 def _sha(path: Path) -> str:
@@ -87,8 +88,9 @@ def _inputs(case: Scenario, data: Path, steps: int) -> tuple[Path, Path, dict, s
         model = read_json(hf / "config.json")
         return hf, native, model.get("text_config", model), answer
     root = Path(os.environ["DS_EP_CROP"]).resolve()
-    actor = preflight(root, data, case.ep, rollout=True, world=case.world, answer_column=answer)
-    require(actor["n_routed_experts"] == 384, "This Flash matrix requires all 384 experts")
+    require(not os.getenv("ENGRAM_ASSETS"), "Unset ENGRAM_ASSETS for compact Flash profiles")
+    profile = "4l8e" if case == CASES["deep"] else "2l16e"
+    actor = preflight(root, data, case.ep, rollout=True, world=case.world, answer_column=answer, profile=profile)
     return root / "actor", root / "vllm", actor, answer
 
 
@@ -116,6 +118,9 @@ def make_recipe(case: Scenario, steps: int, data: Path, output: Path, port: int)
         model = read_json(path / "config.json")
         model.pop("v41_engram_assets_path", None)
         contract[key + "_config_sha256"] = hashlib.sha256(json.dumps(model, sort_keys=True).encode()).hexdigest()
+    if case.world > 1:
+        manifest = read_json(hf.parent / "crop.json")
+        contract.update(profile=manifest["profile"], weight_bytes=manifest["weight_bytes"])
     return cfg, contract
 
 
@@ -149,6 +154,7 @@ def verify(output: Path, contract: dict, node: int, *, save: bool = True) -> dic
     if save:
         save_json(output / "training.json", {"nonzero_gradient": positive, "steps": rows})
     return {"steps": steps, "hosts": sorted(hosts), "policy_version": steps, "ep": case.ep,
+            "layers": contract["layers"], "experts": contract["experts"],
             "experts_per_rank": contract["experts"] // case.ep, "nonzero_gradient": positive,
             "cross_node_ep": case.nodes > 1, "training_ep": case.ep > 1}
 

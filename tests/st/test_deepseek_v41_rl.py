@@ -52,3 +52,9 @@ def test_flash_eight_grpo():
 def test_flash_dual_grpo():
     """Run one global EP16 trainer and two local generation servers."""
     _run("dual")
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level2", card_mark="allcards", essential_mark="essential")
+def test_flash_four_layer_grpo():
+    """TC05 exercises four successive MoE layers with one expert per rank."""
+    _run("deep")
