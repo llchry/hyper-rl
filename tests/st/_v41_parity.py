@@ -1,0 +1,110 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Deterministic teacher-forced EP parity without rollout, reward noise or optimizer steps."""
+
+import hashlib
+from pathlib import Path
+
+import torch
+import torch.distributed as dist
+
+from hyper_rl.trainer.distributed import run_synchronized
+from .deepseek_v41_ep import require, save_json
+from .st_evidence import read_json
+
+
+def _compare_tensor(tensor, path, reference):
+    """Stream FP32 chunks to avoid keeping two complete gradients in memory."""
+    error_sq = norm_sq = maximum = actual_sq = 0.0
+    with path.open("wb" if reference else "rb") as stream:
+        for chunk in tensor.detach().view(-1).split(2 ** 22):
+            actual = chunk.cpu().float()
+            require(bool(torch.isfinite(actual).all()), f"Nonfinite gradient in {path}")
+            actual_sq += float(actual.square().sum(dtype=torch.float64))
+            if reference:
+                actual.numpy().tofile(stream)
+                continue
+            expected = torch.frombuffer(bytearray(stream.read(4 * actual.numel())), dtype=torch.float32)
+            require(expected.shape == actual.shape, f"Truncated reference in {path}")
+            diff = actual - expected
+            maximum = max(maximum, float(diff.abs().max()))
+            error_sq += float(diff.square().sum(dtype=torch.float64))
+            norm_sq += float(expected.square().sum(dtype=torch.float64))
+        if not reference:
+            require(not stream.read(1), f"Extra reference data in {path}")
+    return {"norm": actual_sq ** 0.5, "max_abs": maximum, "relative_l2": (error_sq / max(norm_sq, 1e-30)) ** 0.5}
+
+
+def _gradients(model, folder: Path, reference: bool):
+    """Restore global parameter order with DTensor before comparing all populated gradients."""
+    params = sorted((name, p) for name, p in model.named_parameters() if p.requires_grad)
+    signature = {name: list(p.shape) if p.grad is not None else None for name, p in params}
+    signatures = [None] * dist.get_world_size()
+    dist.all_gather_object(signatures, signature)
+    require(all(entry == signature for entry in signatures), "Gradient names or global shapes differ across ranks")
+    root = folder.parent / "ep1"
+    if not reference:
+        require(read_json(root / "parameters.json") == signature, "EP1/EP8 parameter or gradient coverage mismatch")
+    results = {}
+    for index, (name, parameter) in enumerate(params):
+        grad = parameter.grad
+        if grad is None:
+            continue
+        full = grad.full_tensor() if hasattr(grad, "full_tensor") else grad
+
+        def record(value=full, key=name, number=index):
+            require(list(value.shape) == signature[key], f"Local gradient remained sharded for {key}")
+            if dist.get_rank() == 0:
+                results[key] = _compare_tensor(value.contiguous(), root / f"gradient-{number}.bin", reference)
+
+        run_synchronized("gradient comparison " + name, record)
+        del record, full
+    if dist.get_rank() == 0:
+        save_json(folder / "parameters.json", signature)
+        save_json(folder / "gradients.json", results)
+
+
+def parity(trainer, report, folder):
+    """Use identical next-token targets, one sequence per rank and a fixed mean NLL."""
+    trainer.residency.move(offload=False)
+    actor = trainer.actor
+    model = actor.actor_model
+    model.eval()
+    model.zero_grad(set_to_none=True)
+    actor._set_gradient_sync(True)
+    batch = next(iter(trainer.train_dataloader))
+    ids, mask = batch["input_ids"], batch["attention_mask"]
+    require(ids.shape[0] == 1 and ids.shape[1] > 1 and bool(mask.all()), "Expected one unpadded prompt")
+    digest = hashlib.sha256(ids.cpu().numpy().tobytes() + mask.cpu().numpy().tobytes()).hexdigest()
+    captured = []
+
+    def capture(_module, _inputs, outputs):
+        logits = outputs["logits"] if isinstance(outputs, dict) else outputs.logits
+        captured.append(logits.detach())
+
+    with model.register_forward_hook(capture):
+        values = actor.sequence_log_probs(ids.to(trainer.device), mask.to(trainer.device))[0].float()
+    loss = -values.mean()
+    loss.backward()
+    require(len(captured) == 1 and captured[0].shape[:2] == ids.shape, "Missing dense vocabulary logits")
+    path = folder.parent / "ep1" / f"logits-{report['rank']}.bin"
+    report["logit_shape"] = list(captured[0].shape)
+    report["logits"] = run_synchronized(
+        "logit comparison", lambda: _compare_tensor(captured[0].contiguous(), path, report["ep"] == 1)
+    )
+    captured.clear()
+    report.update(input_sha256=digest, tokens=ids.shape[1], log_probs=values.detach().cpu().tolist(),
+                  nll=float(loss.detach()), steps=1)
+    _gradients(model, folder, report["ep"] == 1)

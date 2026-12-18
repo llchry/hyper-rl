@@ -205,7 +205,7 @@ def _validate_colocated_vllm(
     rollout_tp: int,
 ) -> None:
     """Validate colocated rollout topology and residency requirements."""
-    if trainer_world_size <= 1:
+    if trainer_world_size <= 1 and "colocated_nodes" not in vllm:
         raise ValueError(
             "Colocated rollout requires a multi-rank Trainer topology"
         )
@@ -218,10 +218,11 @@ def _validate_colocated_vllm(
             "Colocated rollout derives its physical NPUs from the Trainer; "
             "remove rollout.vllm.visible_devices"
         )
-    if rollout_dp * model_parallel_size(vllm) != trainer_world_size:
+    if rollout_dp * model_parallel_size(vllm) * vllm.get("colocated_nodes", 1) != trainer_world_size:
         raise ValueError(
             "Colocated rollout devices must match the Trainer world: "
             f"data_parallel_size={rollout_dp}, tensor_parallel_size={rollout_tp}, "
+            f"colocated_nodes={vllm.get('colocated_nodes', 1)}, "
             f"pipeline_parallel_size={vllm.get('pipeline_parallel_size', 1)}, "
             f"context_parallel_size={vllm.get('context_parallel_size', 1)}, trainer_world_size={trainer_world_size}"
         )
@@ -912,6 +913,11 @@ def validate_config(config: Mapping[str, Any], algorithm: RLAlgorithm) -> None:
     _validate_accelerator_options(train, accelerator, config, algorithm)
     _validate_training_optimizer(train, rollout, model, algorithm)
     model_registration = build_model_registration(config)
+    if "colocated_nodes" in optional_mapping(rollout, "vllm"):
+        if (model_registration.family != "deepseek_v41" or algorithm.name != "grpo"
+                or rollout.get("engine") != "vllm" or agentic.get("runner", "internal") != "internal"
+                or any(key in config for key in ("colocate_async", "async_training", "reward_model", "distillation"))):
+            raise ValueError("colocated_nodes requires synchronous native DeepSeek V4.1 GRPO with internal rewards")
     _validate_model_scope(config, model_registration)
     _validate_token_log_probs(config, model_registration, algorithm)
     _validate_dynamic_batching(config, model_registration, algorithm)

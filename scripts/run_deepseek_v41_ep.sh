@@ -29,6 +29,7 @@ export RL_ST_TIMEOUT="${RL_ST_TIMEOUT:-3600}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
 test_file="$repo/tests/st/test_deepseek_v41_ep.py"
 export DS_VLLM_EP=0
+unset DS_EP_PARITY
 case "${1:-help}" in
     doctor)
         unset VLLM_PLUGINS
@@ -70,12 +71,13 @@ print(f"Input checks passed: layers={config['num_hidden_layers']} EP={ep} "
 PY
         ;;
     compare) target="$test_file::test_deepseek_v41_ep_forward" ;;
+    parity) export DS_EP=8 DS_EP_PARITY=1; target="$test_file::test_deepseek_v41_ep_parity" ;;
     rl) target="$test_file::test_deepseek_v41_ep_grpo" ;;
     rl-ep) export DS_VLLM_EP=1; target="$test_file::test_deepseek_v41_ep_grpo" ;;
     both) target="$test_file" ;;
     *)
         echo 'Usage: bash scripts/run_deepseek_v41_ep.sh prepare --source DIR [--layers 1] [--actor-only]'
-        echo '       bash scripts/run_deepseek_v41_ep.sh doctor|check|compare|rl|rl-ep|both'
+        echo '       bash scripts/run_deepseek_v41_ep.sh doctor|check|compare|parity|rl|rl-ep|both'
         exit 2
         ;;
 esac

@@ -29,6 +29,7 @@ from hyper_rl.config.loader import load_config
 from hyper_rl.trainer.build import build_trainer
 from hyper_rl.trainer.distributed import run_synchronized
 from .deepseek_v41_ep import CASE, require, save_json
+from ._v41_collectives import ExchangeProbe, observe_weights
 
 
 def _observe(stats: dict):
@@ -45,10 +46,10 @@ def _observe(stats: dict):
     return forward
 
 
-def _attach(trainer: Any, ep: int, handles: list) -> dict:
+def _attach(trainer: Any, ep: int, handles: list, world: int = CASE.world, *, probe=False) -> dict:
     mesh = trainer.parallel_dims
     rank = dist.get_rank()
-    require(dist.get_world_size() == mesh.dp_size == CASE.world, "Expected TP1 and DP8")
+    require(dist.get_world_size() == mesh.dp_size == world, f"Expected TP1 and DP{world}")
     require(mesh.ep_size == ep, f"Requested EP{ep}, got EP{mesh.ep_size}")
     report = {"rank": rank, "ep": mesh.ep_size, "edp_shard": mesh.edp_shard_size,
               "group": [rank], "ep_rank": 0, "layers": {}}
@@ -62,7 +63,11 @@ def _attach(trainer: Any, ep: int, handles: list) -> dict:
             stats = {"experts": int(experts.local_expert_count), "rows": 0, "calls": 0, "backward": 0}
             report["layers"][name] = stats
             handles.append(experts.register_forward_hook(_observe(stats)))
+            if probe:
+                handles.append(experts.register_forward_pre_hook(observe_weights(stats)))
         require(bool(handles), "No HyperParallel local V4.1 experts found")
+        if probe:
+            handles.append(ExchangeProbe(report))
     print(f"DS_EP_INIT {report}", flush=True)
     return report
 
@@ -84,6 +89,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("config", type=Path)
     parser.add_argument("--rollout", action="store_true")
+    parser.add_argument("--parity", action="store_true")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
     logging.getLogger("hyper_rl.utils.monitoring").setLevel(logging.INFO)
@@ -93,8 +99,12 @@ def main() -> None:
     handles = []
     try:
         try:
-            report = run_synchronized("inspect EP", lambda: _attach(trainer, ep, handles))
-            if not args.rollout:
+            report = run_synchronized("inspect EP", lambda: _attach(trainer, ep, handles, probe=args.parity))
+            if args.parity:
+                from ._v41_parity import parity
+
+                run_synchronized("EP parity", lambda: parity(trainer, report, args.config.parent))
+            elif not args.rollout:
                 run_synchronized("EP forward", lambda: _forward(trainer, report))
         except BaseException as error:
             trainer.lifecycle.fail(error, "deepseek_v41_ep")

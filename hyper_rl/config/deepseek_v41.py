@@ -84,7 +84,13 @@ def _validate_mesh(train: Mapping[str, Any], vllm: Mapping[str, Any], environmen
     world = mesh["dp_shard"] * tp
     if any(mesh.get(axis, 1) != 1 for axis in ("cp", "pp", "dp_replicate")):
         raise ValueError("DeepSeek-V4.1 packed GRPO requires CP=PP=dp_replicate=1")
-    resolve_vllm_rollout_topology(vllm, {**environment, "LOCAL_WORLD_SIZE": str(world)})
+    nodes = vllm.get("colocated_nodes", 1)
+    if not _is_integer(nodes) or nodes not in (1, 2) or world % nodes:
+        raise ValueError("colocated_nodes must be 1 or 2 and divide the training world")
+    if nodes > 1 and (tp != 1 or ep != world or vllm.get("tensor_parallel_size") != 1
+                      or vllm.get("enable_expert_parallel", False)):
+        raise ValueError("Two-node V4.1 requires global trainer EP, TP1 and node-local DP rollout")
+    resolve_vllm_rollout_topology(vllm, {**environment, "LOCAL_WORLD_SIZE": str(world // nodes)})
     if ep == 1 and mesh.get("edp_shard", 1) != 1:
         raise ValueError("edp_shard > 1 requires ep > 1")
     if world % (ep * mesh.get("edp_shard", 1)):

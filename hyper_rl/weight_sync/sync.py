@@ -18,6 +18,7 @@ __all__ = [
     "ActorRolloutWeightSync",
     "PolicySnapshot",
     "coordinator_call",
+    "NodeRolloutControl",
     "synchronized_call",
     "synchronize_error",
 ]
@@ -102,6 +103,45 @@ def coordinator_call(operation: str, callback: Callable[[], Any]) -> Any:
     return shared[0]
 
 
+class NodeRolloutControl:
+    """Keep handles on their host and require agreement between local vLLM owners."""
+
+    def __init__(self, nodes: int) -> None:
+        """All trainer ranks create the node groups in identical order."""
+        self.world = dist.get_world_size()
+        if nodes != 2 or self.world % nodes:
+            raise ValueError("Two equal torchrun rank blocks are required")
+        self.size = self.world // nodes
+        rank = dist.get_rank()
+        self.owner = rank % self.size == 0
+        self.group = None
+        for start in range(0, self.world, self.size):
+            ranks = list(range(start, start + self.size))
+            group = dist.new_group(ranks=ranks)
+            if rank in ranks:
+                self.group = group
+
+    def gather_local(self, value: Any) -> list[Any]:
+        """Never send a device UUID or an IPC handle to another host."""
+        results = [None] * self.size
+        dist.all_gather_object(results, value, group=self.group)
+        return results
+
+    def run_on_owners(self, operation: str, callback: Callable[[], Any]) -> Any:
+        """Run once per host and propagate local RPC failures to every trainer."""
+        return synchronized_call(operation, lambda: callback() if self.owner else None)
+
+    def call(self, operation: str, callback: Callable[[], Any]) -> Any:
+        """Compare both owners' scalar responses before advancing the publication."""
+        result = self.run_on_owners(operation, callback)
+        results = [None] * self.world
+        dist.all_gather_object(results, result)
+        owners = results[::self.size]
+        if any(value != owners[0] for value in owners):
+            raise RuntimeError(f"Node-local rollout disagreement during {operation}: {owners}")
+        return owners[0]
+
+
 class ActorRolloutWeightSync:
     """Move policy Actor weights into rollout and publish versions atomically."""
 
@@ -113,6 +153,7 @@ class ActorRolloutWeightSync:
         weight_transfer: Optional[Any],
         *,
         sleep_level: int = 1,
+        node_control: Optional[NodeRolloutControl] = None,
     ) -> None:
         """Initialize publication; level 2 requires a complete publish after every training sleep."""
         if not isinstance(sleep_level, int) or isinstance(sleep_level, bool) or sleep_level not in (1, 2):
@@ -122,7 +163,7 @@ class ActorRolloutWeightSync:
         self._model_name = model_name
         self._deployment = deployment
         self._sleep_level = sleep_level
-        self._control_call = coordinator_call
+        self._control_call = node_control.call if node_control is not None else coordinator_call
         self._client_provider = client_provider
         self._weight_transfer = weight_transfer
         self._policy_version = 0
@@ -175,13 +216,13 @@ class ActorRolloutWeightSync:
             )
         return worker_version
 
-    @staticmethod
     def _server_owner_call(
+        self,
         operation: str,
         callback: Callable[[], Any],
     ) -> Any:
-        """Run one mutating server operation exactly once on the coordinator."""
-        return coordinator_call(operation, callback)
+        """Run a mutating operation once per server."""
+        return self._control_call(operation, callback)
 
     def prepare_for_training(self) -> None:
         """Sleep colocated rollout before policy Actor training starts."""

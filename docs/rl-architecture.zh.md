@@ -11,6 +11,9 @@
 数据合同在 `data/`，算法和角色在 `algorithm/`、`workers/`，生成与权重发布在 `rollout/`，CPU 异步协议在 `async_runtime/`。
 
 仅保留 native-vLLM 和流式 full_gather，按部署选择 IPC/HCCL。
+同步 V4.1 GRPO 显式配置 `rollout.vllm.colocated_nodes=1` 可启用单卡基线。
+设置为 2 时，训练使用跨机 EP 和 TP1。各机本地 rank 0 管理本机回环地址上的 vLLM。
+权重桶全局广播，IPC 句柄只在本机传递。两端版本一致才能恢复采样。详见 [EP 运行手册](deepseek-v41-ep.md)。
 旧 consistency、Hyper 推理模型和 direct_reshard 已删除；新版 checkpoint 显式采用 schema 2，不兼容历史快照。
 GRPO/PPO/GSPO、MoE、RM、Teacher、Agent 及两种异步模式继续遵守原有支持矩阵；目录迁移不扩展支持范围。
 

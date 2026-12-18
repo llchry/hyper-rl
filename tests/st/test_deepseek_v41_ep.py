@@ -25,7 +25,9 @@ import pytest
 import yaml
 
 from tests.common.mark_utils import arg_mark
-from .deepseek_v41_ep import CASE, compare, preflight, recipe, require, validate_ranks, validate_training
+from .deepseek_v41_ep import (
+    CASE, check_parity, compare, preflight, recipe, require, validate_ranks, validate_training,
+)
 from .st_cases import REPO_ROOT
 from .st_runtime import available_port, execute
 
@@ -47,7 +49,7 @@ def _setup(monkeypatch: pytest.MonkeyPatch, *, rollout: bool) -> tuple:
     monkeypatch.setenv("VLLM_HOST_IP", "127.0.0.1")
     monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo")
     monkeypatch.delenv("VLLM_PLUGINS", raising=False)
-    phase = "rl" if rollout else "compare"
+    phase = "rl" if rollout else ("parity" if os.getenv("DS_EP_PARITY") == "1" else "compare")
     if rollout and os.environ.get("DS_VLLM_EP") == "1":
         require(actor["n_routed_experts"] % CASE.world == 0, "Native DP8 EP requires a multiple of 8 experts")
         phase = "rl-vllm-ep"
@@ -58,7 +60,7 @@ def _setup(monkeypatch: pytest.MonkeyPatch, *, rollout: bool) -> tuple:
     return root, data, ep, actor, output
 
 
-def _launch(root: Path, data: Path, output: Path, ep: int, *, rollout: bool) -> None:
+def _launch(root: Path, data: Path, output: Path, ep: int, *, rollout: bool, parity=False) -> None:
     output.mkdir(exist_ok=True)
     config = recipe(root, data, output, ep, available_port(), rollout=rollout,
                     vllm_ep=os.environ.get("DS_VLLM_EP") == "1")
@@ -68,6 +70,8 @@ def _launch(root: Path, data: Path, output: Path, ep: int, *, rollout: bool) -> 
             f"--nproc-per-node={CASE.world}", "--module", "tests.st._deepseek_v41_ep_worker", str(path)]
     if rollout:
         args.append("--rollout")
+    if parity:
+        args.append("--parity")
     print(f"EP{ep} log {output / 'phase-1.log'}", flush=True)
     execute(args, output, 1, output.name, int(os.environ["RL_ST_TIMEOUT"]), "")
 
@@ -92,3 +96,14 @@ def test_deepseek_v41_ep_grpo(monkeypatch: pytest.MonkeyPatch) -> None:
     _launch(root, data, output, ep, rollout=True)
     validate_ranks(output, ep, actor, rollout=True)
     validate_training(output, require_grad=os.environ.get("DS_EP_REQUIRE_GRAD") == "1")
+
+
+@pytest.mark.skipif(os.getenv("DS_EP_PARITY") != "1", reason="Explicit gradient storage opt-in required")
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level2", card_mark="allcards", essential_mark="essential")
+def test_deepseek_v41_ep_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Same eight prompts and actor checkpoint, EP1 versus EP8, no optimizer updates."""
+    root, data, _, actor, output = _setup(monkeypatch, rollout=False)
+    for degree in (1, 8):
+        _launch(root, data, output / f"ep{degree}", degree, rollout=False, parity=True)
+    check_parity(output, actor)
+    print((output / "parity.json").read_text(encoding="utf-8"))

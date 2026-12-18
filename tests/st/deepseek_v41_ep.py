@@ -56,15 +56,16 @@ def _checkpoint(path: Path) -> dict:
     return config
 
 
-def preflight(root: Path, data: Path, ep: int, *, rollout: bool) -> dict:
+def preflight(root: Path, data: Path, ep: int, *, rollout: bool, world: int = CASE.world,
+              answer_column: str = "answer") -> dict:
     """Validate crop provenance and the raw train split before launching torchrun."""
     manifest = read_json(root / "crop.json")
     original = read_json(Path(manifest["source"]) / "config.json")["text_config"]
     actor = _checkpoint(root / "actor")
     check_dimensions(actor, original, manifest["layers"])
     require(0 < manifest["layers"] < original["num_hidden_layers"], "Expected a strict prefix")
-    require(ep in (2, 4, 8) and actor["n_routed_experts"] % ep == 0,
-            "DS_EP must be 2, 4 or 8 and divide the original expert count")
+    require(ep in (2, 4, 8, 16) and world % ep == 0 and actor["n_routed_experts"] % ep == 0,
+            "DS_EP must divide the training world and the original expert count")
     if rollout:
         native = _checkpoint(root / "vllm")["text_config"]
         check_dimensions(native, original, manifest["layers"])
@@ -72,8 +73,9 @@ def preflight(root: Path, data: Path, ep: int, *, rollout: bool) -> dict:
                 "Actor and vLLM tokenizer mismatch")
     parquet = pq.ParquetFile(data / "train.parquet")
     names = parquet.schema_arrow.names
-    require({"question", "answer"}.issubset(names), f"Need original question/answer columns, found {names}")
-    require(parquet.metadata.num_rows >= 2 * CASE.world, "Need at least 16 training rows")
+    require({"question", answer_column}.issubset(names),
+            f"Need original question/{answer_column} columns, found {names}")
+    require(parquet.metadata.num_rows >= 2 * world, f"Need at least {2 * world} training rows")
     return actor
 
 
@@ -102,16 +104,23 @@ def recipe(root: Path, data: Path, output: Path, ep: int, port: int, *, rollout:
 def validate_ranks(output: Path, ep: int, actor: dict, *, rollout: bool) -> list[dict]:
     """Check reciprocal group membership, local expert partitions and actual dispatch."""
     reports = [read_json(output / f"rank{rank}.json") for rank in range(CASE.world)]
+    check_rank_reports(reports, ep, actor, rollout=rollout, completed=2, world=CASE.world)
+    return reports
+
+
+def check_rank_reports(reports: list[dict], ep: int, actor: dict, *, rollout: bool, completed: int, world: int) -> None:
+    """Validate the full training world for a forward run or a completed RL step."""
+    require(len(reports) == world, "Missing rank reports")
     for rank, report in enumerate(reports):
         group = report["group"]
         require(report["rank"] == rank and report["ep"] == ep, f"Rank or EP mismatch on {rank}")
         require(len(group) == len(set(group)) == ep and rank in group, f"Invalid EP group on {rank}")
-        require(all(0 <= peer < CASE.world and reports[peer]["group"] == group for peer in group),
+        require(all(0 <= peer < world and reports[peer]["group"] == group for peer in group),
                 f"Inconsistent EP groups on {rank}")
         require(report["ep_rank"] == group.index(rank), f"Incorrect EP rank on {rank}")
-        require(report["edp_shard"] == (CASE.world // ep if ep > 1 else 1), f"Wrong EDP on {rank}")
+        require(report["edp_shard"] == (world // ep if ep > 1 else 1), f"Wrong EDP on {rank}")
         if rollout:
-            require(report["steps"] == 2, f"Training incomplete on {rank}")
+            require(report["steps"] == completed, f"Training incomplete on {rank}")
         if ep == 1:
             continue
         require(len(report["layers"]) == actor["num_hidden_layers"], f"Missing EP layers on {rank}")
@@ -128,7 +137,31 @@ def validate_ranks(output: Path, ep: int, actor: dict, *, rollout: bool) -> list
             else:
                 expected = sum(reports[peer]["tokens"] for peer in group) * actor["num_experts_per_tok"]
                 require(rows == expected, f"{group}/{name} received {rows}, expected {expected} routes")
-    return reports
+
+
+def check_traffic(reports: list[dict], *, cross_host: bool) -> None:
+    """Require actual expert shards and reciprocal nonlocal floating-point payloads in both directions."""
+    for rank, report in enumerate(reports):
+        if report["ep"] == 1:
+            continue
+        for layer in report["layers"].values():
+            for key in ("gate_up_proj", "down_proj"):
+                require(layer["local_weights"][key][0] == layer["experts"], f"Wrong weight shard on {rank}")
+        group = report["group"]
+        if rank != group[0]:
+            continue
+        for phase in ("forward", "backward"):
+            remote = 0
+            for i, src in enumerate(group):
+                row = reports[src]["traffic"][phase]
+                require(row["calls"] > 0, f"No {phase} EP exchange on {src}")
+                for j, dst in enumerate(group):
+                    sent = row["sent"][j]
+                    received = reports[dst]["traffic"][phase]["received"][i]
+                    require(sent == received and sent >= 0, f"Unmatched {phase} exchange {src}->{dst}")
+                    if src != dst and (not cross_host or reports[src]["host"] != reports[dst]["host"]):
+                        remote += sent
+            require(remote > 0, f"No remote {phase} payload in {group}")
 
 
 def compare(reference: list[dict], candidate: list[dict], output: Path, atol: float) -> None:
@@ -146,10 +179,33 @@ def compare(reference: list[dict], candidate: list[dict], output: Path, atol: fl
     require(result["passed"], f"EP log-probability mismatch {result}")
 
 
-def validate_training(output: Path, *, require_grad: bool) -> None:
-    """Validate the production publication metrics and distinguish zero-reward smoke runs."""
-    rows = metrics(output / "phase-1.log")
-    require(set(rows) == {1, 2}, "Expected exactly two training steps")
+def check_parity(output: Path, actor: dict) -> None:
+    """Check next-token probabilities, NLL and all materialized global parameter gradients."""
+    base, test = [validate_ranks(output / f"ep{degree}", degree, actor, rollout=False) for degree in (1, 8)]
+    check_rank_reports(test, 8, actor, rollout=True, completed=1, world=8)
+    check_traffic(test, cross_host=False)
+    gradients = read_json(output / "ep8/gradients.json")
+    baseline = read_json(output / "ep1/gradients.json")
+    require(gradients.keys() == baseline.keys() and gradients, "Gradient coverage mismatch")
+    for records in (baseline, gradients):
+        require(any(".experts." in name and row["norm"] > 0 for name, row in records.items()),
+                "No nonzero expert gradient")
+    failed = [name for name, row in gradients.items() if row["relative_l2"] > 0.05 and row["max_abs"] > 1e-5]
+    nll = max(abs(a["nll"] - b["nll"]) for a, b in zip(base, test, strict=True))
+    require(all(a["logit_shape"] == b["logit_shape"] for a, b in zip(base, test, strict=True)),
+            "Logit shapes differ")
+    logits = max(row["logits"]["relative_l2"] for row in test)
+    compare(base, test, output, 0.05)
+    passed = not failed and nll <= 0.01 and logits <= 0.01
+    save_json(output / "parity.json", {"passed": passed, "max_nll_delta": nll, "max_logit_relative_l2": logits,
+              "gradient_tensors": len(gradients), "failed_gradients": failed,
+              "forward": read_json(output / "comparison.json")})
+    require(passed, f"EP8 parity failed: logits {logits}, NLL delta {nll}, gradients {failed}")
+
+
+def check_metrics(rows: dict, steps: int) -> bool:
+    """Check every requested GRPO publication, including the final step."""
+    require(steps >= 2 and set(rows) == set(range(1, steps + 1)), "Incomplete GRPO steps")
     changed = False
     for step, row in rows.items():
         positive, _ = _validate_step_row(row, step, CASE)
@@ -158,6 +214,13 @@ def validate_training(output: Path, *, require_grad: bool) -> None:
         require(row.get("training/rollout_probs_diff_valid") == 1
                 and row.get("training/log_probs_valid_tokens", 0) > 0
                 and "training/rollout_log_probs_diff_max" in row, f"Missing rollout log probabilities at {step}")
+    return changed
+
+
+def validate_training(output: Path, *, require_grad: bool) -> None:
+    """Validate the production publication metrics and distinguish zero-reward smoke runs."""
+    rows = metrics(output / "phase-1.log")
+    changed = check_metrics(rows, 2)
     save_json(output / "training.json", {"nonzero_gradient": changed, "require_grad": require_grad, "steps": rows})
     if not changed:
         print("Both gradient norms are zero. No learning signal demonstrated. Check reward/zero_std_groups.")

@@ -773,6 +773,7 @@ class VLLMGenerationEngine:
             self._ensure_client,
             publisher,
             sleep_level=self._config.get("sleep_level", 1),
+            node_control=publisher.node_control if self._config.get("colocated_nodes", 1) > 1 else None,
         )
 
     @property
@@ -1275,7 +1276,10 @@ class VLLMGenerationEngine:
         per_engine_capacity = (
             max_num_seqs * _VLLM_CHILD_CAPACITY_OVERSUBSCRIPTION
         )
-        if self._trainer_request_size is not None:
+        if self._config.get("colocated_nodes", 1) > 1:
+            trainer_world_size = int(os.environ["LOCAL_WORLD_SIZE"])
+            trainer_rank = int(os.environ["LOCAL_RANK"])
+        elif self._trainer_request_size is not None:
             trainer_world_size = self._trainer_request_size
             trainer_rank = self._trainer_request_rank
         else:
@@ -1623,6 +1627,7 @@ def build_vllm_engine(
                             * int(vllm_config.get("context_parallel_size", 1))),
         bucket_size_bytes=normalized_weight_sync.bucket_size_bytes,
         strategy=normalized_weight_sync.strategy,
+        colocated_nodes=vllm_config.get("colocated_nodes", 1),
     )
     return VLLMGenerationEngine(
         model,
