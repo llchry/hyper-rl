@@ -9,6 +9,7 @@ Paths are relative to ``; `tests/ut/` is relative to the repository root.
 | Construction and support matrix | `scripts/train_rl.py`, this run's YAML | `hyper_rl/config/loader.py`, `hyper_rl/config/`, `hyper_rl/trainer/build.py` | `tests/ut/trainer/test_config_runtime.py` |
 | Explicit replacement rules | `train.plan_overrides`, role overrides | `hyper_rl/config/resolve.py`, `hyper_rl/workers/adapters/qwen3.py` | `test_qwen3_master.py`, `test_moe_config.py` |
 | Synchronous training | Default execution mode | `hyper_rl/trainer/sync.py` | `test_trainer_orchestration.py` |
+| DeepSeek-V4.1 Flash training EP on eight NPUs | [Launcher](../scripts/run_deepseek_v41_ep.sh) with `DS_EP_CROP`, `RL_ST_DATA` and `DS_EP=4` | [Layer prefix](../tests/st/_deepseek_v41_crop.py) keeps all experts. [Recipe](../tests/st/deepseek_v41_ep.py) reuses the [V4.1 overrides](../examples/gsm8k/configs/deepseek_v41_tiny_gsm8k_8npu.yaml) and native vLLM. | [ST](../tests/st/test_deepseek_v41_ep.py) runs `compare` against EP1 and `rl` for two GRPO steps. [CPU checks](../tests/ut/utils/deepseek_v41_ep_checks.py) run explicitly. |
 | Disjoint asynchronous training | `async_training` | `hyper_rl/trainer/fully_async.py`, `hyper_rl/async_runtime/producer.py` | `tests/ut/fully_async/` |
 | Colocated asynchronous training | `colocate_async` | `hyper_rl/trainer/colocate_async.py`, `hyper_rl/async_runtime/colocated.py` | `tests/ut/colocate_async/` |
 | GRPO/PPO/GSPO | `algorithm.name` | `hyper_rl/algorithm/`, `hyper_rl/workers/actor.py`, `critic.py` | `tests/ut/algorithm/`, `policy/` |
