@@ -72,7 +72,7 @@ def _launch(root: Path, data: Path, output: Path, ep: int, *, rollout: bool) -> 
     execute(args, output, 1, output.name, int(os.environ["RL_ST_TIMEOUT"]), "")
 
 
-@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level2", card_mark="allcards", essential_mark="essential")
 def test_deepseek_v41_ep_forward(monkeypatch: pytest.MonkeyPatch) -> None:
     """Compare the same per-rank raw GSM8K prompt with and without trainer EP."""
     root, data, ep, actor, output = _setup(monkeypatch, rollout=False)
@@ -85,7 +85,7 @@ def test_deepseek_v41_ep_forward(monkeypatch: pytest.MonkeyPatch) -> None:
     print((output / "comparison.json").read_text(encoding="utf-8"))
 
 
-@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level2", card_mark="allcards", essential_mark="essential")
 def test_deepseek_v41_ep_grpo(monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise actor backward, native vLLM rollout, and two full-gather publications."""
     root, data, ep, actor, output = _setup(monkeypatch, rollout=True)
