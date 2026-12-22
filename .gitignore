@@ -35,6 +35,7 @@ venv/
 *.svg
 !docs/images/agentic_rl_architecture.svg
 !docs/assets/hyper-rl-logo.svg
+!docs/assets/hyper-rl-logo-dark.svg
 !docs/assets/hyper-rl-architecture.svg
 *.perf
 *.info

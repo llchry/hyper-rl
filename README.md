@@ -1,7 +1,11 @@
-# Hyper-RL
-
 <!-- markdownlint-disable MD033 -->
-<p align="center"><img src="docs/assets/hyper-rl-logo.svg" width="144" height="96" alt="Hyper-RL logo"></p>
+<h1 id="hyper-rl" align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hyper-rl-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/hyper-rl-logo.svg">
+    <img src="docs/assets/hyper-rl-logo.svg" alt="HyperRL" width="309">
+  </picture>
+</h1>
 <p align="center"><strong>Simple to use · Easy to extend · Ascend-friendly</strong></p>
 <p align="center"><strong>English</strong> | <a href="README.zh.md">简体中文</a></p>
 <p align="center"><a href="#why-hyper-rl">Why Hyper-RL</a> · <a href="#architecture">Architecture</a> · <a href="#installation-and-environment">Installation</a> · <a href="#quick-start">Quick Start</a> · <a href="#examples">Examples</a> · <a href="#documentation">Documentation</a></p>

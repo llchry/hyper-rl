@@ -1,7 +1,11 @@
-# Hyper-RL
-
 <!-- markdownlint-disable MD033 -->
-<p align="center"><img src="docs/assets/hyper-rl-logo.svg" width="144" height="96" alt="Hyper-RL logo"></p>
+<h1 id="hyper-rl" align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hyper-rl-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/hyper-rl-logo.svg">
+    <img src="docs/assets/hyper-rl-logo.svg" alt="HyperRL" width="309">
+  </picture>
+</h1>
 <p align="center"><strong>极简易用 · 易于扩展 · 昇腾亲和</strong></p>
 <p align="center"><a href="README.md">English</a> | <strong>简体中文</strong></p>
 <p align="center"><a href="#why-hyper-rl">Why Hyper-RL</a> · <a href="#architecture">架构</a> · <a href="#installation-and-environment">安装</a> · <a href="#quick-start">快速开始</a> · <a href="#examples">示例</a> · <a href="#documentation">文档</a></p>
