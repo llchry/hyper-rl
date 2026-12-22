@@ -42,6 +42,7 @@ def _compact_pair(root, profile, monkeypatch):
                 kv_source_layer_ids=[2], index_source_layer_ids=[2], candidate_source_layer_id=20,
                 candidate_topk_blocks=2048)
     original = {"text_config": text, "architectures": [rl.ARCH], "model_type": "deepseek_v41"}
+    original["vision_config"] = {"num_hidden_layers": 32, "hidden_size": 1024}
     rl.save_json(root / "config.json", original)
     (root / "tokenizer.json").write_text("{}")
     tensors = {key: torch.ones(2) for key in ("embed.weight", "norm.weight", "head.weight",
@@ -50,6 +51,7 @@ def _compact_pair(root, profile, monkeypatch):
         prefix = f"layers.{i}.ffn."
         tensors[prefix + "gate.weight"] = torch.arange(384.0)[:, None].repeat(1, 8)
         tensors[prefix + "gate.bias"] = torch.arange(384.0)
+        tensors[prefix + "gate.bias_vl"] = torch.arange(384.0)
         for j in range(experts + 1):
             for p in (1, 2, 3):
                 tensors[prefix + f"experts.{j}.w{p}.weight"] = torch.full((2, 2), float(j))
@@ -142,7 +144,7 @@ def test_export_budget(tmp_path, monkeypatch):
 @pytest.mark.parametrize("profile", ["3l16e", "4l8e"])
 def test_indexer_repair(tmp_path, monkeypatch, profile):
     """Preserve Ascend mode 3 for early indexers and repair only known broken crops."""
-    from tests.st.deepseek_v41_ep import repair_indexer
+    from tests.st.deepseek_v41_ep import repair_rollout
 
     _inputs(tmp_path)
     root = _compact_pair(tmp_path, profile, monkeypatch)
@@ -159,11 +161,36 @@ def test_indexer_repair(tmp_path, monkeypatch, profile):
             rl.preflight(root, tmp_path, 8, rollout=True)
         if blocks:
             with pytest.raises(AssertionError, match="candidate_topk_blocks"):
-                repair_indexer(root)
-    repair_indexer(root)
-    repair_indexer(root)
+                repair_rollout(root)
+    repair_rollout(root, indexer_only=True)
+    repair_rollout(root)
     assert rl.read_json(path) == expected
     assert (root / "actor/config.json").read_bytes() == actor
+    rl.preflight(root, tmp_path, 8, rollout=True)
+
+
+@pytest.mark.parametrize("profile", ["3l16e", "4l8e"])
+def test_text_only_rollout(tmp_path, monkeypatch, profile):
+    """A text-only worker must never allocate an unpublished vision router bias."""
+    from tests.st.deepseek_v41_ep import repair_rollout
+
+    _inputs(tmp_path)
+    root = _compact_pair(tmp_path, profile, monkeypatch)
+    path = root / "vllm/config.json"
+    expected = rl.read_json(path)
+    assert expected["vision_config"] == {"num_hidden_layers": 0, "hidden_size": 1024}
+    source = rl.read_json(tmp_path / "config.json")
+    assert source["vision_config"]["num_hidden_layers"] == 32
+    weights = rl.read_json(root / "vllm" / crop.INDEX)["weight_map"]
+    assert not any(name.endswith(".bias_vl") for name in weights)
+    assert "layers.0.ffn.gate.bias" in weights
+    rl.save_json(path, dict(expected, vision_config=source["vision_config"]))
+    repair_rollout(root, indexer_only=True)
+    with pytest.raises(AssertionError, match="repair-rollout"):
+        rl.preflight(root, tmp_path, 8, rollout=True)
+    repair_rollout(root)
+    repair_rollout(root)
+    assert rl.read_json(path) == expected
     rl.preflight(root, tmp_path, 8, rollout=True)
 
 

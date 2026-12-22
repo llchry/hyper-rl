@@ -100,8 +100,8 @@ def _check_rollout_cache(native: dict, original: dict) -> None:
             "Run bash scripts/run_deepseek_v41_ep.sh repair-indexer")
 
 
-def repair_indexer(root: Path) -> None:
-    """Restore only the legacy -1/0 pair, leaving actor and weight files untouched."""
+def repair_rollout(root: Path, *, indexer_only: bool = False) -> None:
+    """Repair known text-only rollout config mismatches without touching weights."""
     manifest = read_json(root / "crop.json")
     profile = manifest.get("profile")
     require(profile in ("3l16e", "4l8e"), "Expected a 3l16e or 4l8e rollout crop")
@@ -113,19 +113,28 @@ def repair_indexer(root: Path) -> None:
     native = config["text_config"]
     require((native["num_hidden_layers"], native["n_routed_experts"]) == PROFILES[profile],
             "Unexpected rollout dimensions")
-    if (native["candidate_source_layer_id"], native["candidate_topk_blocks"]) != (-1, 0):
-        _check_rollout_cache(native, original)
-        print("Indexer configuration already matches the source")
-        return
-    for key in ("candidate_source_layer_id", "candidate_topk_blocks"):
-        native[key] = original[key]
+    changed = []
+    if (native["candidate_source_layer_id"], native["candidate_topk_blocks"]) == (-1, 0):
+        for key in ("candidate_source_layer_id", "candidate_topk_blocks"):
+            native[key] = original[key]
+            changed.append(key)
     _check_rollout_cache(native, original)
+    vision = config.get("vision_config") or {}
+    if not indexer_only and vision.get("num_hidden_layers", 0):
+        weights = read_json(path.parent / INDEX)["weight_map"]
+        require(not any(k.endswith(".bias_vl") or k.startswith("vision.") for k in weights),
+                "Refusing to disable vision for a checkpoint containing vision weights")
+        vision["num_hidden_layers"] = 0
+        changed.append("vision_config.num_hidden_layers")
+    if not changed:
+        print("No changes needed")
+        return
     with TemporaryDirectory(dir=path.parent) as staging:
         updated = Path(staging) / path.name
         save_json(updated, config)
         updated.chmod(path.stat().st_mode & 0o777)
         updated.replace(path)
-    print(f"Restored candidate settings from the original Flash config in {path}")
+    print(f"Updated {changed} in {path}")
 
 
 def preflight(root: Path, data: Path, ep: int, *, rollout: bool, world: int = CASE.world,
@@ -147,9 +156,13 @@ def preflight(root: Path, data: Path, ep: int, *, rollout: bool, world: int = CA
     require(ep in (2, 4, 8, 16) and world % ep == 0 and actor["n_routed_experts"] % ep == 0,
             "DS_EP must divide the training world and the retained expert count")
     if rollout:
-        native = _checkpoint(root / "vllm")["text_config"]
+        config = _checkpoint(root / "vllm")
+        native = config["text_config"]
         check_dimensions(native, original, manifest["layers"])
         if manifest.get("profile"):
+            require((config.get("vision_config") or {}).get("num_hidden_layers", 0) == 0,
+                    "Text-only rollout cannot publish gate.bias_vl. "
+                    "Run bash scripts/run_deepseek_v41_ep.sh repair-rollout")
             _check_rollout_cache(native, original)
             _check_compact(root / "vllm", native, manifest)
             require(read_json(root / "actor" / INDEX) == read_json(root / "vllm" / INDEX), "Weight indices differ")

@@ -64,6 +64,10 @@ def _native_config(original: dict, layers: int) -> dict:
     """Keep vLLM's composite schema while selecting the same text-only prefix."""
     config = deepcopy(original)
     config.pop("quantization_config", None)
+    # The text-only export omits gate.bias_vl. Ascend registers that parameter
+    # whenever vLLM flattens a nonzero vision depth into vision_n_layers.
+    if config.get("vision_config"):
+        config["vision_config"]["num_hidden_layers"] = 0
     text = config["text_config"]
     # Hyper-RL's native worker reads hf_config.n_routed_experts when verifying publication.
     config["n_routed_experts"] = text["n_routed_experts"]
