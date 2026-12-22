@@ -224,6 +224,37 @@ cat "$D/parity.json"
 
 新运行的 `ranks[].moe` 按层比较 MoE 输入、路由器原始 logits（`scores`）、按专家编号排序的路由权重以及 MoE 输出。`changed_tokens` 为 TopK 专家集合变化的 token 数，`first_changed` 为首个变化的输入位置。若集合发生变化，权重向量的差异也可能包含不同专家的贡献。旧运行缺少逐层记录，显示为 `null`。定位时寻找最早出现差异的阶段，逐层指标仅用于诊断。EP1 的参考激活与梯度一样需要限制访问。
 
+### TC04-A 至 E 对照实验
+
+沿用第 7 节的 3L16E、原始数据和八卡环境。所有对照均为单机八卡，前向、反向均执行，不启动 vLLM、不更新参数。每对使用独立进程组，同一 rank 的输入哈希必须相同。测试进程退出后不保留框架改动。依赖仓库锁定的 HyperParallel 实现。
+
+| 命令参数 | 两次计算 | 要回答的问题 |
+| --- | --- | --- |
+| `parity` 或 `parity-a` | EP1 → EP8 | 正式验收，保持原生路由、算子和阈值 |
+| `parity-b1` | EP1 → EP1 | 不切专家时的重复运行误差 |
+| `parity-b8` | EP8 → EP8 | 含实际 EP 通信的重复运行误差 |
+| `parity-c` | EP1 → EP8 | EP8 回放每层每个 token 的 EP1 专家 ID，用 EP8 当前分数重新计算归一化权重，保留梯度；验证专家集合不变 |
+| `parity-d` | EP1 → EP8 | EP8 通过 HP 开关禁用融合 Permute/Unpermute，保留原生通用路径的权重转换与聚合 |
+| `parity-e` | EP1 → EP8 | 两侧按全局专家编号，用 FP32 乘路由权重并累加，最后转回专家输出精度 |
+
+单独跑某一对时将下方参数换成对应名称。`parity-b` 连续跑 B1、B8。`parity-all` 顺序跑六对，共 12 次八卡启动。按每对预留约 40 GB 磁盘空间估算，全套建议预留约 240 GB。空间紧张时分组跑并归档。E 会为 EP1 的每个 token 展开 TopK 个槽位，用原专家模块逐槽计算单位权重输出，内存峰值可能升高。EP8 复用 HP 的派发、专家计算和 All-to-All，通过逆排列恢复原槽位后聚合。E 会改变聚合顺序和实现，不能单凭误差下降断言某个算子有缺陷。
+
+~~~bash
+export DS_EP_CROP=/models/crops/flash-3l16e
+export RL_ST_DATA=/data/gsm8k
+export RL_ST_DEVICES=0,1,2,3,4,5,6,7
+export RL_ST_TIMEOUT=10800
+export RL_ST_RESULT_ROOT=/data/results/v41
+unset ENGRAM_ASSETS
+mkdir -p "$RL_ST_RESULT_ROOT"
+df -h "$RL_ST_RESULT_ROOT"
+bash scripts/run_deepseek_v41_ep.sh parity-all
+~~~
+
+按终端 `DS_EP_RESULT` 找到目录。根目录 `summary.json` 每完成一对就更新。全套的 `a/`、`b1/`、`b8/`、`c/`、`d/`、`e/` 各有 `parity.json` 和 `comparison.json`。单对运行直接写入结果根目录。B 的第二次结果在 `repeat/`，其余第二次在 `ep8/`。离线汇总时传单对目录，如 `bash scripts/run_deepseek_v41_ep.sh parity-report "$D/c"`。
+
+数值超限会继续运行下一对，最后统一返回失败。若是启动、输入、通信、路由或梯度覆盖异常，立即停止，先检查对应的 `phase-1.log`。对照各组 `max_logprob`、`over_atol`、`max_logit_relative_l2`、`max_nll_delta` 和 `failed_gradients` 数量。逐层看 `ranks[].moe`，核对 `rank*.json` 中的 `parity_case`、`forward_diagnostic_calls` 和 `diagnostic_calls`。后者包含激活重算。B 至 E 仅用于定位，即使全部通过也不能替代 A 的正式结论。
+
 ## 8. TC05 可选的单机八卡四层训练
 
 在原始 Flash 上另导出前四层，每层选前 8 个路由专家。子 shell 内临时修改路径，退出后仍使用进入子 shell 前的路径。已准备好 4L8E 时跳过 prepare。

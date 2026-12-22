@@ -26,7 +26,8 @@ import yaml
 
 from tests.common.mark_utils import arg_mark
 from .deepseek_v41_ep import (
-    CASE, check_parity, compare, preflight, recipe, require, validate_ranks, validate_training,
+    CASE, PARITY_PAIRS, check_parity, compare, parity_pair, preflight, recipe, require, save_json,
+    validate_ranks, validate_training,
 )
 from .st_cases import REPO_ROOT
 from .st_runtime import available_port, execute
@@ -51,6 +52,8 @@ def _setup(monkeypatch: pytest.MonkeyPatch, *, rollout: bool) -> tuple:
     monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo")
     monkeypatch.delenv("VLLM_PLUGINS", raising=False)
     phase = "rl" if rollout else ("parity" if os.getenv("DS_EP_PARITY") == "1" else "compare")
+    if phase == "parity" and os.getenv("DS_PARITY_CASE", "a") != "a":
+        phase += "-" + os.environ["DS_PARITY_CASE"]
     if rollout and os.environ.get("DS_VLLM_EP") == "1":
         require(actor["n_routed_experts"] % CASE.world == 0, "Native DP8 EP requires a multiple of 8 experts")
         phase = "rl-vllm-ep"
@@ -61,8 +64,8 @@ def _setup(monkeypatch: pytest.MonkeyPatch, *, rollout: bool) -> tuple:
     return root, data, ep, actor, output
 
 
-def _launch(root: Path, data: Path, output: Path, ep: int, *, rollout: bool, parity=False) -> None:
-    output.mkdir(exist_ok=True)
+def _launch(root: Path, data: Path, output: Path, ep: int, *, rollout: bool, parity=False, case="a") -> None:
+    output.mkdir(parents=True, exist_ok=True)
     config = recipe(root, data, output, ep, available_port(), rollout=rollout,
                     vllm_ep=os.environ.get("DS_VLLM_EP") == "1")
     path = output / "recipe.yaml"
@@ -72,7 +75,7 @@ def _launch(root: Path, data: Path, output: Path, ep: int, *, rollout: bool, par
     if rollout:
         args.append("--rollout")
     if parity:
-        args.append("--parity")
+        args.extend(["--parity", "--parity-case", case])
     print(f"EP{ep} log {output / 'phase-1.log'}", flush=True)
     execute(args, output, 1, output.name, int(os.environ["RL_ST_TIMEOUT"]), "")
 
@@ -102,9 +105,22 @@ def test_deepseek_v41_ep_grpo(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.skipif(os.getenv("DS_EP_PARITY") != "1", reason="Explicit gradient storage opt-in required")
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level2", card_mark="allcards", essential_mark="essential")
 def test_deepseek_v41_ep_parity(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Same eight prompts and actor checkpoint, EP1 versus EP8, no optimizer updates."""
+    """Run independent reference/candidate workers with identical prompts and no updates."""
+    selected = os.getenv("DS_PARITY_CASE", "a")
+    require(selected in (*PARITY_PAIRS, "b", "all"), "Invalid TC04 variant")
+    cases = {"all": tuple(PARITY_PAIRS), "b": ("b1", "b8")}.get(selected, (selected,))
     root, data, _, actor, output = _setup(monkeypatch, rollout=False)
-    for degree in (1, 8):
-        _launch(root, data, output / f"ep{degree}", degree, rollout=False, parity=True)
-    check_parity(output, actor)
-    print((output / "parity.json").read_text(encoding="utf-8"))
+    summary = {}
+    for case in cases:
+        directory = output / case if len(cases) > 1 else output
+        for name, degree in parity_pair(case):
+            _launch(root, data, directory / name, degree, rollout=False, parity=True, case=case)
+        result = check_parity(directory, actor, case, enforce=False)
+        fields = ("passed", "diagnostic", "max_nll_delta", "max_logit_relative_l2")
+        summary[case] = {key: result[key] for key in fields}
+        summary[case].update(max_logprob=result["forward"]["max_abs"], over_atol=result["forward"]["over_atol"],
+                             failed_gradients=len(result["failed_gradients"]))
+        save_json(output / "summary.json", summary)
+        print(f"DS_PARITY {case} {summary[case]} {directory / 'parity.json'}", flush=True)
+    failed = [case for case in cases if not summary[case]["passed"]]
+    require(not failed, f"TC04 parity failed for {failed}. See {output / 'summary.json'}")

@@ -29,7 +29,7 @@ export RL_ST_TIMEOUT="${RL_ST_TIMEOUT:-3600}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
 test_file="$repo/tests/st/test_deepseek_v41_ep.py"
 export DS_VLLM_EP=0
-unset DS_EP_PARITY
+unset DS_EP_PARITY DS_PARITY_CASE
 case "${1:-help}" in
     doctor)
         unset VLLM_PLUGINS
@@ -86,14 +86,20 @@ PY
         exec python - "${2:?Provide the 3L16E parity result directory}" <<'PY'
 from pathlib import Path
 import sys
-from tests.st.deepseek_v41_ep import check_parity
+from tests.st.deepseek_v41_ep import check_parity, read_json
 
 root = Path(sys.argv[1]).resolve()
-check_parity(root, {"num_hidden_layers": 3, "n_routed_experts": 16, "num_experts_per_tok": 6})
+first = root / ("ep1" if (root / "ep1").is_dir() else "ep8") / "rank0.json"
+case = read_json(first).get("parity_case", "a")
+check_parity(root, {"num_hidden_layers": 3, "n_routed_experts": 16, "num_experts_per_tok": 6}, case)
 print((root / "parity.json").read_text(encoding="utf-8"))
 PY
         ;;
-    parity) export DS_EP=8 DS_EP_PARITY=1; target="$test_file::test_deepseek_v41_ep_parity" ;;
+    parity|parity-a|parity-b|parity-b1|parity-b8|parity-c|parity-d|parity-e|parity-all)
+        export DS_EP=8 DS_EP_PARITY=1 DS_PARITY_CASE="${1#parity-}"
+        if [[ "$1" == parity ]]; then export DS_PARITY_CASE=a; fi
+        target="$test_file::test_deepseek_v41_ep_parity"
+        ;;
     rl) target="$test_file::test_deepseek_v41_ep_grpo" ;;
     rl-ep) export DS_VLLM_EP=1; target="$test_file::test_deepseek_v41_ep_grpo" ;;
     both) target="$test_file" ;;
@@ -101,6 +107,7 @@ PY
         echo 'Usage: bash scripts/run_deepseek_v41_ep.sh prepare --source DIR [--profile 3l16e|2l16e|4l8e]'
         echo '       bash scripts/run_deepseek_v41_ep.sh prepare --source DIR --layers N [--actor-only]'
         echo '       bash scripts/run_deepseek_v41_ep.sh parity-report RESULT_DIR'
+        echo '       bash scripts/run_deepseek_v41_ep.sh parity-{a,b,b1,b8,c,d,e,all}'
         echo '       bash scripts/run_deepseek_v41_ep.sh doctor|repair-rollout|repair-indexer|check|compare|parity|rl|rl-ep|both'
         exit 2
         ;;

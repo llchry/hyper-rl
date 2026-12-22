@@ -23,7 +23,8 @@ import torch.distributed as dist
 
 from hyper_parallel import hsdp_sync_stream
 from hyper_rl.trainer.distributed import run_synchronized
-from .deepseek_v41_ep import require, save_json
+from .deepseek_v41_ep import parity_pair, require, save_json
+from ._v41_diagnostics import install_diagnostic
 from .st_evidence import read_json
 
 
@@ -49,7 +50,7 @@ def _compare_tensor(tensor, path, reference):
     return {"norm": actual_sq ** 0.5, "max_abs": maximum, "relative_l2": (error_sq / max(norm_sq, 1e-30)) ** 0.5}
 
 
-def _gradients(model, folder: Path, reference: bool):
+def _gradients(model, folder: Path, reference: bool, reference_dir="ep1"):
     """Restore global parameter order with DTensor before comparing all populated gradients."""
     hsdp_sync_stream()
     params = sorted((name, p) for name, p in model.named_parameters() if p.requires_grad)
@@ -69,7 +70,7 @@ def _gradients(model, folder: Path, reference: bool):
 
     run_synchronized("record gradient sources", report_sources)
     require(any(sources.values()), f"No main_grad or grad after backward for {len(params)} trainable parameters")
-    root = folder.parent / "ep1"
+    root = folder.parent / reference_dir
     if not reference:
         require(read_json(root / "parameters.json") == signature, "EP1/EP8 parameter or gradient coverage mismatch")
     results = {}
@@ -127,20 +128,24 @@ def _trace_moe(model, stack):
     return traces
 
 
-def _moe_deltas(traces, folder, rank, reference):
+def _moe_deltas(traces, folder, rank, reference, reference_dir="ep1", replay=False):
     """Compare routed sets independent of top-k ordering and align weights by expert ID."""
     result = {}
     for name, tensors in traces.items():
         require(set(tensors) == {"inputs", "scores", "weights", "ids", "outputs"}, f"Missing MoE trace {name}")
         local = {k: (v.to_local() if hasattr(v, "to_local") else v).cpu() for k, v in tensors.items()}
-        ids, order = local.pop("ids").sort(dim=-1)
+        raw_ids = local.pop("ids")
+        ids, order = raw_ids.sort(dim=-1)
         local["weights"] = local["weights"].gather(-1, order)
-        prefix = folder.parent / "ep1" / f"moe-{rank}-{name}"
+        prefix = folder.parent / reference_dir / f"moe-{rank}-{name}"
         path = Path(f"{prefix}-ids.json")
         metrics = {key: _compare_tensor(value.contiguous(), Path(f"{prefix}-{key}.bin"), reference)
                    for key, value in local.items()}
         if reference:
             save_json(path, ids.tolist())
+            if replay:
+                save_json(Path(f"{prefix}-replay.json"), raw_ids.tolist())
+            result[name] = {"reference": True}
             continue
         expected = torch.tensor(read_json(path), dtype=ids.dtype)
         require(ids.shape == expected.shape, f"Router shape changed at {name}")
@@ -149,7 +154,7 @@ def _moe_deltas(traces, folder, rank, reference):
     return result
 
 
-def parity(trainer, report, folder):
+def parity(trainer, report, folder, case="a"):
     """Use identical next-token targets, one sequence per rank and a fixed mean NLL."""
     trainer.residency.move(offload=False)
     actor = trainer.actor
@@ -161,29 +166,44 @@ def parity(trainer, report, folder):
     ids, mask = batch["input_ids"], batch["attention_mask"]
     require(ids.shape[0] == 1 and ids.shape[1] > 1 and bool(mask.all()), "Expected one unpadded prompt")
     digest = hashlib.sha256(ids.cpu().numpy().tobytes() + mask.cpu().numpy().tobytes()).hexdigest()
+    pair = dict(parity_pair(case))
+    reference_dir = next(iter(pair))
+    reference = folder.name == reference_dir
+    require(pair.get(folder.name) == report["ep"], "Unexpected TC04 case directory or EP degree")
+    report.update(parity_case=case, diagnostic_calls=0)
+    if not reference:
+        def verify_input():
+            baseline = read_json(folder.parent / reference_dir / f"rank{report['rank']}.json")
+            require(baseline["input_sha256"] == digest, "Changed TC04 input before forward")
+
+        run_synchronized("verify diagnostic inputs", verify_input)
     captured = []
 
     def capture(_module, _inputs, outputs):
         logits = outputs["logits"] if isinstance(outputs, dict) else outputs.logits
         captured.append(logits.detach())
 
-    with ExitStack() as stack:
-        stack.enter_context(model.register_forward_hook(capture))
-        traces = _trace_moe(model, stack)
-        values = actor.sequence_log_probs(ids.to(trainer.device), mask.to(trainer.device))[0].float()
-    loss = -values.mean()
-    _backward_with_route_counts(loss, report)
+    with ExitStack() as diagnostic:
+        run_synchronized("install TC04 controls", lambda: install_diagnostic(
+            diagnostic, model, report, folder.parent / reference_dir, ids.shape[1], trainer.device))
+        with ExitStack() as stack:
+            stack.enter_context(model.register_forward_hook(capture))
+            traces = _trace_moe(model, stack)
+            values = actor.sequence_log_probs(ids.to(trainer.device), mask.to(trainer.device))[0].float()
+        report["forward_diagnostic_calls"] = report["diagnostic_calls"]
+        loss = -values.mean()
+        _backward_with_route_counts(loss, report)
     require(len(captured) == 1 and captured[0].shape[:2] == ids.shape, "Missing dense vocabulary logits")
-    path = folder.parent / "ep1" / f"logits-{report['rank']}.bin"
+    path = folder.parent / reference_dir / f"logits-{report['rank']}.bin"
     report["logit_shape"] = list(captured[0].shape)
     report["logits"] = run_synchronized(
-        "logit comparison", lambda: _compare_tensor(captured[0].contiguous(), path, report["ep"] == 1)
+        "logit comparison", lambda: _compare_tensor(captured[0].contiguous(), path, reference)
     )
     captured.clear()
     report["moe"] = run_synchronized(
-        "MoE comparison", lambda: _moe_deltas(traces, folder, report["rank"], report["ep"] == 1)
+        "MoE comparison", lambda: _moe_deltas(traces, folder, report["rank"], reference, reference_dir, case == "c")
     )
     traces.clear()
     report.update(input_sha256=digest, tokens=ids.shape[1], log_probs=values.detach().cpu().tolist(),
                   nll=float(loss.detach()), steps=1)
-    _gradients(model, folder, report["ep"] == 1)
+    _gradients(model, folder, reference, reference_dir)

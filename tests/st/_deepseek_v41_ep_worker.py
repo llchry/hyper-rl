@@ -91,6 +91,7 @@ def main() -> None:
     parser.add_argument("config", type=Path)
     parser.add_argument("--rollout", action="store_true")
     parser.add_argument("--parity", action="store_true")
+    parser.add_argument("--parity-case", default="a")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
     logging.getLogger("hyper_rl.utils.monitoring").setLevel(logging.INFO)
@@ -104,7 +105,7 @@ def main() -> None:
             if args.parity:
                 from ._v41_parity import parity
 
-                run_synchronized("EP parity", lambda: parity(trainer, report, args.config.parent))
+                run_synchronized("EP parity", lambda: parity(trainer, report, args.config.parent, args.parity_case))
             elif not args.rollout:
                 run_synchronized("EP forward", lambda: _forward(trainer, report))
         except BaseException as error:
