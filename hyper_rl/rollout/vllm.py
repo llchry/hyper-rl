@@ -33,7 +33,7 @@ from urllib import request as urllib_request
 import torch
 import torch.distributed as dist
 
-from hyper_rl.config.deepseek_v41 import engram_config
+from hyper_rl.config.deepseek_v41 import checkpoint_text, engram_config
 from hyper_rl.data.contracts import RouterTrace, resize_router_trace
 from hyper_rl.unified_execution.batch_invariant import verify_batch_invariant
 from hyper_rl.utils.cpu_threads import configure_inference_cpu_threads
@@ -972,7 +972,8 @@ class VLLMGenerationEngine:
         if self._rollout_model.family in ("deepseek_v41", "deepseek_v4"):
             # Text-only RL: skip the vision tower and multimodal warmup.
             command.append("--language-model-only")
-        if self._rollout_model.family == "deepseek_v41":
+        # vLLM rejects EngramConfig even with offload disabled when no n-gram layers exist.
+        if self._rollout_model.family == "deepseek_v41" and checkpoint_text(self._rollout_dir).get("engram_layer_ids"):
             command.extend(("--engram-config", json.dumps(engram_config(self._config))))
         for key, default in (
             ("trust_remote_code", True),
