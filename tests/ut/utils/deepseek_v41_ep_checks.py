@@ -69,6 +69,19 @@ def test_flash_recipe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, degree: i
     assert config["train"]["plan_overrides"] == ep.load_config(str(ep.BASE), [])["train"]["plan_overrides"]
 
 
+@pytest.mark.parametrize("degree", [1, 8])
+@pytest.mark.parametrize("layers", [[], [1]])
+def test_parity_engram_plan(tmp_path, degree, layers):
+    """Both parity runs must use the actual actor's Engram layout."""
+    actor = _inputs(tmp_path)
+    actor.update(num_hidden_layers=2, v41_engram_layer_ids=layers)
+    ep.save_json(tmp_path / "actor/config.json", actor)
+    cfg = ep.recipe(tmp_path, tmp_path, tmp_path, degree, 18501, rollout=False)
+    base = ep.load_config(str(ep.BASE), [])["train"]["plan_overrides"]
+    expected = [rule for rule in base if layers or rule["match"] != "model.layers.*.engram"]
+    assert cfg["train"]["plan_overrides"] == expected
+
+
 def test_native_ep_flag(tmp_path: Path) -> None:
     """vLLM Native uses a boolean switch independent of the actor EP degree."""
     config = ep.recipe(tmp_path, tmp_path, tmp_path, 2, 18602, rollout=True, vllm_ep=True)

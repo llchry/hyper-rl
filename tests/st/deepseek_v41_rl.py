@@ -97,8 +97,7 @@ def _inputs(case: Scenario, data: Path, steps: int) -> tuple[Path, Path, dict, s
 def make_recipe(case: Scenario, steps: int, data: Path, output: Path, port: int) -> tuple[dict, dict]:
     """Keep both phases on the allocated devices and use two sampled responses per prompt."""
     hf, native, actor, answer = _inputs(case, data, steps)
-    cfg = recipe(hf.parent, data, output, case.ep, port, rollout=True)
-    cfg["model"].update(weights_path=str(hf), tokenizer_path=str(hf))
+    cfg = recipe(hf.parent, data, output, case.ep, port, rollout=True, actor_path=hf)
     cfg["data"].update(max_train_samples=case.world * steps, prompt_column="question", answer_column=answer)
     cfg["train"]["max_steps"] = steps
     mesh = cfg["train"]["accelerator"]

@@ -103,6 +103,9 @@ def test_matrix_recipe(tmp_path, monkeypatch, name, world, ep, edp):
     answer = "ansower" if name == "eight" else "answer"
     pq.write_table(pa.table({"question": ["q"] * 32, answer: ["a"] * 32}), tmp_path / "train.parquet")
     config, contract = rl.make_recipe(case, 2, tmp_path, tmp_path, 18501)
+    matches = [rule["match"] for rule in config["train"]["plan_overrides"]]
+    assert ("model.layers.*.engram" in matches) == (world == 1)
+    assert "*.mlp.forward" in matches and "model.layers.*.self_attn" in matches
     validate_config(resolve_vllm_automatic_limits(config), build_algorithm(config["algorithm"]))
     runtime = build_runtime_config(config)
     assert runtime.accelerator.ep_size == ep

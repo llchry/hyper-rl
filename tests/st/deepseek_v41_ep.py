@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
+from hyper_rl.config.deepseek_v41 import checkpoint_text
 from hyper_rl.config.loader import load_config
 from .st_cases import Case, EXAMPLES
 from .st_evidence import _validate_step_row, metrics, read_json, require
@@ -118,10 +119,16 @@ def preflight(root: Path, data: Path, ep: int, *, rollout: bool, world: int = CA
     return actor
 
 
-def recipe(root: Path, data: Path, output: Path, ep: int, port: int, *, rollout: bool, vllm_ep: bool = False) -> dict:
+def recipe(root: Path, data: Path, output: Path, ep: int, port: int, *, rollout: bool, vllm_ep: bool = False,
+           actor_path: Path | None = None) -> dict:
     """Reuse the production V4.1 overrides and native rollout without replacing routing."""
     config = load_config(str(BASE), [])
-    actor = str(root / "actor")
+    actor_path = actor_path or root / "actor"
+    actor = str(actor_path)
+    # The Tiny template requires Engram. Only an explicitly empty layer list omits it.
+    if (actor_path / "config.json").is_file() and checkpoint_text(actor_path).get("engram_layer_ids") == []:
+        plan = config["train"]["plan_overrides"]
+        plan[:] = [rule for rule in plan if rule["match"] != "model.layers.*.engram"]
     config["model"].update(weights_path=actor, tokenizer_path=actor)
     config["data"].update(train_path=str(data / "train.parquet"), test_path=str(data / "test.parquet"),
                           max_train_samples=2 * CASE.world, shuffle=False)
