@@ -190,7 +190,7 @@ def main() -> None:
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--profile", choices=PROFILES, help="Expert prefix without Engram (default 2l16e)")
+    selection.add_argument("--profile", choices=PROFILES, help="Expert prefix without Engram (default 3l16e)")
     selection.add_argument("--layers", type=int, help="Legacy prefix retaining every expert")
     parser.add_argument("--engram-assets", type=Path)
     parser.add_argument("--actor-only", action="store_true", help="Skip native rollout export")
@@ -208,7 +208,7 @@ def main() -> None:
     if args.layers is None:
         if args.actor_only or args.engram_assets:
             parser.error("Compact profiles export both roles without Engram. Use --layers for legacy crops.")
-        _compact(source, output, original, args.profile or "2l16e")
+        _compact(source, output, original, args.profile or "3l16e")
         return
     if not 1 <= args.layers < text["num_hidden_layers"]:
         parser.error("Select a nonempty, strictly shorter decoder prefix")

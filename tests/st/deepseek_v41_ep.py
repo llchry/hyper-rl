@@ -29,7 +29,7 @@ from .st_evidence import _validate_step_row, metrics, read_json, require
 
 ARCH = "DeepseekV41ForCausalLM"
 INDEX = "model.safetensors.index.json"
-PROFILES = {"2l16e": (2, 16), "4l8e": (4, 8)}
+PROFILES = {"3l16e": (3, 16), "2l16e": (2, 16), "4l8e": (4, 8)}
 MAX_BYTES = 8_000_000_000
 CASE = Case("deepseek-v41-ep", family="deepseek_v41", dp_shard=8)
 BASE = EXAMPLES / "gsm8k/configs/deepseek_v41_tiny_gsm8k_8npu.yaml"
@@ -83,6 +83,14 @@ def _check_compact(folder: Path, text: dict, manifest: dict) -> None:
                 require(handle.get_slice(key).get_shape() == shape, f"Wrong router shape for {key}")
 
 
+def _check_rollout_cache(native: dict) -> None:
+    """Ascend V4.1 allocates SWA pages alongside long KV and indexer pages."""
+    compressed = {i for i, ratio in enumerate(native.get("compress_ratios", [])) if ratio > 0}
+    sources = compressed.intersection(native.get("kv_source_layer_ids", []))
+    require(sources and sources.issubset(native.get("index_source_layer_ids", [])),
+            "V4.1 rollout needs compressed KV and indexer layers. Prepare --profile 3l16e in a new DS_EP_CROP")
+
+
 def preflight(root: Path, data: Path, ep: int, *, rollout: bool, world: int = CASE.world,
               answer_column: str = "answer", profile: str | None = None) -> dict:
     """Validate crop provenance and the raw train split before launching torchrun."""
@@ -105,6 +113,7 @@ def preflight(root: Path, data: Path, ep: int, *, rollout: bool, world: int = CA
         native = _checkpoint(root / "vllm")["text_config"]
         check_dimensions(native, original, manifest["layers"])
         if manifest.get("profile"):
+            _check_rollout_cache(native)
             _check_compact(root / "vllm", native, manifest)
             require(read_json(root / "actor" / INDEX) == read_json(root / "vllm" / INDEX), "Weight indices differ")
         require((root / "actor/tokenizer.json").read_bytes() == (root / "vllm/tokenizer.json").read_bytes(),

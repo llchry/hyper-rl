@@ -63,7 +63,8 @@ from tests.st.deepseek_v41_ep import preflight, read_json
 
 root = Path(os.environ["DS_EP_CROP"])
 ep = int(os.environ["DS_EP"])
-rollout = not read_json(root / "crop.json")["actor_only"]
+manifest = read_json(root / "crop.json")
+rollout = not manifest["actor_only"] and manifest.get("profile") != "2l16e"
 config = preflight(root, Path(os.environ["RL_ST_DATA"]), ep, rollout=rollout)
 print(f"Input checks passed: layers={config['num_hidden_layers']} EP={ep} "
       f"experts/rank={config['n_routed_experts'] // ep} top_k={config['num_experts_per_tok']} "
@@ -76,7 +77,7 @@ PY
     rl-ep) export DS_VLLM_EP=1; target="$test_file::test_deepseek_v41_ep_grpo" ;;
     both) target="$test_file" ;;
     *)
-        echo 'Usage: bash scripts/run_deepseek_v41_ep.sh prepare --source DIR [--profile 2l16e|4l8e]'
+        echo 'Usage: bash scripts/run_deepseek_v41_ep.sh prepare --source DIR [--profile 3l16e|2l16e|4l8e]'
         echo '       bash scripts/run_deepseek_v41_ep.sh prepare --source DIR --layers N [--actor-only]'
         echo '       bash scripts/run_deepseek_v41_ep.sh doctor|check|compare|parity|rl|rl-ep|both'
         exit 2

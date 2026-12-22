@@ -38,8 +38,8 @@ def _compact_pair(root, profile, monkeypatch):
     """Exercise the real shard writer with small tensors and a minimal config builder."""
     layers, experts = crop.PROFILES[profile]
     text = rl.read_json(root / "config.json")["text_config"]
-    text.update(hidden_size=8, engram_layer_ids=[1], engram_num_embeddings=[3], compress_ratios=[0] * 40,
-                kv_source_layer_ids=[], index_source_layer_ids=[], candidate_source_layer_id=-1)
+    text.update(hidden_size=8, engram_layer_ids=[1], engram_num_embeddings=[3], compress_ratios=[0, 0] + [2] * 38,
+                kv_source_layer_ids=[2], index_source_layer_ids=[2], candidate_source_layer_id=-1)
     original = {"text_config": text, "architectures": [rl.ARCH], "model_type": "deepseek_v41"}
     rl.save_json(root / "config.json", original)
     (root / "tokenizer.json").write_text("{}")
@@ -58,7 +58,7 @@ def _compact_pair(root, profile, monkeypatch):
     def build(model, actor, **kwargs):
         actor.mkdir()
         config = dict(model["text_config"], num_hidden_layers=kwargs["text_layers"], architectures=[rl.ARCH],
-                      model_type="deepseek_v4", compress_ratios=[0] * layers)
+                      model_type="deepseek_v4", compress_ratios=model["text_config"]["compress_ratios"][:layers])
         rl.save_json(actor / "config.json", config)
 
     target = root / profile
@@ -85,7 +85,7 @@ def test_matrix_recipe(tmp_path, monkeypatch, name, world, ep, edp):
     monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: SimpleNamespace(type="npu"))
     monkeypatch.delenv("ENGRAM_ASSETS", raising=False)
     if world > 1:
-        profile = "4l8e" if name == "deep" else "2l16e"
+        profile = "4l8e" if name == "deep" else "3l16e"
         monkeypatch.setenv("DS_EP_CROP", str(_compact_pair(tmp_path, profile, monkeypatch)))
     for key, role in (("TINY_HF", "actor"), ("TINY_VLLM", "vllm")):
         folder = tmp_path / role
@@ -136,6 +136,17 @@ def test_export_budget(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="exceeds"):
         _compact_pair(tmp_path, "2l16e", monkeypatch)
     assert not (tmp_path / "2l16e/crop.json").exists()
+
+
+def test_swa_only_crop(tmp_path, monkeypatch):
+    """Two SWA layers work for parity but cannot initialize the Ascend V4.1 cache."""
+    _inputs(tmp_path)
+    root = _compact_pair(tmp_path, "2l16e", monkeypatch)
+    rl.preflight(root, tmp_path, 8, rollout=False, profile="2l16e")
+    with pytest.raises(AssertionError, match="compressed KV"):
+        rl.preflight(root, tmp_path, 8, rollout=True)
+    with pytest.raises(AssertionError, match="Expected 3l16e"):
+        rl.preflight(root, tmp_path, 4, rollout=True, profile="3l16e")
 
 
 def test_compact_guards(tmp_path, monkeypatch):

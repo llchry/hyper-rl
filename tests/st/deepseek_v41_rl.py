@@ -89,7 +89,7 @@ def _inputs(case: Scenario, data: Path, steps: int) -> tuple[Path, Path, dict, s
         return hf, native, model.get("text_config", model), answer
     root = Path(os.environ["DS_EP_CROP"]).resolve()
     require(not os.getenv("ENGRAM_ASSETS"), "Unset ENGRAM_ASSETS for compact Flash profiles")
-    profile = "4l8e" if case == CASES["deep"] else "2l16e"
+    profile = "4l8e" if case == CASES["deep"] else "3l16e"
     actor = preflight(root, data, case.ep, rollout=True, world=case.world, answer_column=answer, profile=profile)
     return root / "actor", root / "vllm", actor, answer
 

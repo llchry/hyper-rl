@@ -5,8 +5,8 @@
 | 场景 | 权重 | 训练配置 | 本机 vLLM | 核心验收 |
 | --- | --- | --- | --- | --- |
 | TC01 `single` 单卡 | 已有 Tiny 4L4E | DP1、EP1 | DP1 | 验证单卡采样、奖励、更新与回灌。单卡无法验证跨卡专家通信 |
-| TC02 `eight` 单机八卡 | Flash 2L16E | DP8、EP4、EDP 分片 2 | DP8 | 两个四卡专家组，各 rank 负责每层 4 个路由专家 |
-| TC03 `dual` 双机各八卡 | Flash 2L16E | DP16、EP16、EDP 分片 1 | 每台 DP8 | 同一专家组横跨两台主机，各 rank 负责每层 1 个路由专家 |
+| TC02 `eight` 单机八卡 | Flash 3L16E | DP8、EP4、EDP 分片 2 | DP8 | 两个四卡专家组，各 rank 负责每层 4 个路由专家 |
+| TC03 `dual` 双机各八卡 | Flash 3L16E | DP16、EP16、EDP 分片 1 | 每台 DP8 | 同一专家组横跨两台主机，各 rank 负责每层 1 个路由专家 |
 | TC04 `parity` 单机八卡 | Flash 2L16E | DP8、EP1 对 EP8 | 无采样 | 固定输入下的 logits、NLL 和梯度，EP8 每卡每层 2 个专家 |
 | TC05 `deep` 单机八卡，可选 | Flash 4L8E | DP8、EP8 | DP8 | 每卡每层 1 个路由专家，连续四层路由和反向传播 |
 
@@ -30,7 +30,7 @@ python -c 'import torch, torch_npu, hyper_parallel, vllm, vllm_ascend, pyarrow, 
 ~~~bash
 export RL_ST_DATA=/data/gsm8k
 export RL_ST_RESULT_ROOT=/data/results/v41
-export DS_EP_CROP=/models/crops/flash-2l16e
+export DS_EP_CROP=/models/crops/flash-3l16e
 export DEEPSEEK_V41_RUNTIME=compat
 unset EP EDP_SHARD ENGRAM_ASSETS DEEPSEEK_V41_HCPRE VLLM_PLUGINS
 mkdir -p "$RL_ST_RESULT_ROOT"
@@ -61,23 +61,23 @@ bash scripts/run_deepseek_v41_rl.sh single --run-id tiny01 --summary
 
 ## 3. 单机八卡 Flash
 
-TC02、TC03 和 TC04 共用一份 2L16E。保留前两层、每层编号 0 到 15 的专家及对应路由权重和偏置。保留隐藏维度、专家宽度、共享专家和原始 top-k，去掉 Engram 表及其投影。脚本借助 HyperParallel 反量化选中的权重，训练和 vLLM 共用同一份导出分片。无需手工切成 8 或 16 份。原模型、输出目录和日志目录要相互独立。已有同格式的裁剪产物时跳过 `prepare`。
+TC02、TC03 共用一份 3L16E。前两层只有滑窗注意力，Ascend V4.1 的缓存分配还需要第 3 层的长 KV 和索引缓存。旧 2L16E 会触发 `AscendSlidingWindowMLASpec` 缺少 `kv_cache_specs` 的错误，请保留给 TC04。新目录保留前三层、每层编号 0 到 15 的专家及对应路由权重和偏置。保留隐藏维度、专家宽度、共享专家和原始 top-k，去掉 Engram 表及其投影。脚本借助 HyperParallel 反量化选中的权重，训练和 vLLM 共用同一份导出分片。无需手工切成 8 或 16 份。原模型、输出目录和日志目录要相互独立。已有同格式的裁剪产物时跳过 `prepare`。
 
 ~~~bash
 unset ENGRAM_ASSETS
 export RL_ST_DEVICES=0,1,2,3,4,5,6,7
 export SOURCE=/models/DeepSeek-V4.1-Flash
-bash scripts/run_deepseek_v41_ep.sh prepare --source "$SOURCE" --profile 2l16e
+bash scripts/run_deepseek_v41_ep.sh prepare --source "$SOURCE" --profile 3l16e
 cat "$DS_EP_CROP/crop.json"
 ls "$DS_EP_CROP"/{actor,vllm,crop.json}
-bash scripts/run_deepseek_v41_rl.sh eight --run-id flash08 --check
-bash scripts/run_deepseek_v41_rl.sh eight --run-id flash08 --steps 2
-bash scripts/run_deepseek_v41_rl.sh eight --run-id flash08 --summary
+bash scripts/run_deepseek_v41_rl.sh eight --run-id flash08-3l --check
+bash scripts/run_deepseek_v41_rl.sh eight --run-id flash08-3l --steps 2
+bash scripts/run_deepseek_v41_rl.sh eight --run-id flash08-3l --summary
 ~~~
 
-默认 `prepare` 使用 `2l16e`。两个精简规格都不能传 `--actor-only` 或 `--engram-assets`。已有 1L384E 的目录需换新路径重新准备。显式 `--layers 1` 仍可用于原有全专家用例。保留原模型目录和符号链接，预检会读取原始配置。裁剪改变了路由候选和模型能力，测试只覆盖裁剪版本。
+默认 `prepare` 使用 `3l16e`。三个精简规格都不能传 `--actor-only` 或 `--engram-assets`。已有 1L384E 的目录需换新路径重新准备。显式 `--layers 1` 仍可用于原有全专家用例。保留原模型目录和符号链接，预检会读取原始配置。裁剪改变了路由候选和模型能力，测试只覆盖裁剪版本。
 
-`crop.json` 的 `weight_bytes` 是单份实际张量字节数。按原始维度估计 2L16E 约 5.6 GB，4L8E 约 6.2 GB。导出和启动预检按十进制 8 GB 限制权重。TP1 下每个推理副本仍需完整权重。优化器、激活、KV 缓存及通信缓冲会额外占用内存，权重通过预检不保证训练峰值低于 8 GB。
+`crop.json` 的 `weight_bytes` 是单份实际张量字节数。按原始维度估计 3L16E 约 7.2 GB，2L16E 约 5.6 GB，4L8E 约 6.2 GB。导出和启动预检按十进制 8 GB 限制权重。TP1 下每个推理副本仍需完整权重。优化器、激活、KV 缓存及通信缓冲会额外占用内存，权重通过预检不保证训练峰值低于 8 GB。
 
 ## 4. 双机十六卡 Flash
 
@@ -89,7 +89,7 @@ bash scripts/run_deepseek_v41_rl.sh eight --run-id flash08 --summary
 unset ENGRAM_ASSETS GLOO_SOCKET_IFNAME
 export RL_ST_DEVICES=0,1,2,3,4,5,6,7
 export MASTER_IP=192.0.2.10
-export JOB=flash16-01
+export JOB=flash16-3l
 hostname
 git rev-parse HEAD
 npu-smi info
@@ -152,7 +152,7 @@ tar -C "$RL_ST_RESULT_ROOT/dual" -czf "$RL_ST_RESULT_ROOT/$JOB.tar.gz" "$JOB"
 在 `eight` 和 `dual` 的每一步检查 `step-N.json`。以下命令打印各 rank 的本地权重形状、各层反向次数，以及实际发往其他卡的浮点行数。双机还会单独打印跨主机行数。
 
 ~~~bash
-python - "$RL_ST_RESULT_ROOT/eight/flash08/run-node0" <<'PY'
+python - "$RL_ST_RESULT_ROOT/eight/flash08-3l/run-node0" <<'PY'
 import json, pathlib, sys
 for path in sorted(pathlib.Path(sys.argv[1]).glob("step-*.json")):
     ranks = json.loads(path.read_text())["ranks"]
@@ -169,12 +169,13 @@ PY
 
 ## 7. 同一份 Flash 做 EP1 与 EP8 数值对照
 
-这是额外的单机八卡计算正确性检查。先按第 3 节准备同一份只读减层权重和原始数据。两个进程组依次在同一台八卡设备上跑，保持 DP8、TP1、种子、样本顺序和初始权重不变，仅改变专家并行度。不要用单卡 Tiny 的结果做参照。安排独立的可写结果空间。EP1 会保留 FP32 梯度和 logits 二进制，梯度文件约占有梯度参数总数乘 4 字节，建议 2L16E 为对照结果额外预留 30 GB。每次还原一个完整参数梯度，峰值显存可能高于训练。目录中包含敏感的模型衍生数据，请控制访问范围。
+这是额外的单机八卡计算正确性检查。复用原有 2L16E 和原始数据。若尚未准备，请先设置下面的目录并执行 `bash scripts/run_deepseek_v41_ep.sh prepare --source "$SOURCE" --profile 2l16e`。两个进程组依次在同一台八卡设备上跑，保持 DP8、TP1、种子、样本顺序和初始权重不变，仅改变专家并行度。不要用单卡 Tiny 的结果做参照。安排独立的可写结果空间。EP1 会保留 FP32 梯度和 logits 二进制，梯度文件约占有梯度参数总数乘 4 字节，建议 2L16E 为对照结果额外预留 30 GB。每次还原一个完整参数梯度，峰值显存可能高于训练。目录中包含敏感的模型衍生数据，请控制访问范围。
 
 ~~~bash
 unset ENGRAM_ASSETS
 export RL_ST_DEVICES=0,1,2,3,4,5,6,7
 export RL_ST_TIMEOUT=10800
+export DS_EP_CROP=/models/crops/flash-2l16e
 bash scripts/run_deepseek_v41_ep.sh parity
 ~~~
 
@@ -191,7 +192,7 @@ bash scripts/run_deepseek_v41_ep.sh parity
 
 ## 8. TC05 可选的单机八卡四层训练
 
-在原始 Flash 上另导出前四层，每层选前 8 个路由专家。子 shell 内临时修改路径，退出后仍使用主用例的 2L16E。已准备好 4L8E 时跳过 prepare。
+在原始 Flash 上另导出前四层，每层选前 8 个路由专家。子 shell 内临时修改路径，退出后仍使用进入子 shell 前的路径。已准备好 4L8E 时跳过 prepare。
 
 ~~~bash
 (
