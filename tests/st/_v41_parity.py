@@ -20,6 +20,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+from hyper_parallel import hsdp_sync_stream
 from hyper_rl.trainer.distributed import run_synchronized
 from .deepseek_v41_ep import require, save_json
 from .st_evidence import read_json
@@ -49,19 +50,33 @@ def _compare_tensor(tensor, path, reference):
 
 def _gradients(model, folder: Path, reference: bool):
     """Restore global parameter order with DTensor before comparing all populated gradients."""
+    hsdp_sync_stream()
     params = sorted((name, p) for name, p in model.named_parameters() if p.requires_grad)
-    signature = {name: list(p.shape) if p.grad is not None else None for name, p in params}
+    # Match HP mixed precision before clipping, without preparing or stepping the optimizer.
+    sources = {name: "main_grad" if getattr(p, "main_grad", None) is not None
+               else "grad" if p.grad is not None else None for name, p in params}
+    signature = {name: list(p.shape) if sources[name] else None for name, p in params}
     signatures = [None] * dist.get_world_size()
     dist.all_gather_object(signatures, signature)
     require(all(entry == signature for entry in signatures), "Gradient names or global shapes differ across ranks")
+    def report_sources():
+        if dist.get_rank() == 0:
+            save_json(folder / "gradient_sources.json", sources)
+            fields = list(sources.values())
+            print(f"DS_EP_GRADS trainable={len(params)} main_grad={fields.count('main_grad')} "
+                  f"grad={fields.count('grad')}", flush=True)
+
+    run_synchronized("record gradient sources", report_sources)
+    require(any(sources.values()), f"No main_grad or grad after backward for {len(params)} trainable parameters")
     root = folder.parent / "ep1"
     if not reference:
         require(read_json(root / "parameters.json") == signature, "EP1/EP8 parameter or gradient coverage mismatch")
     results = {}
     for index, (name, parameter) in enumerate(params):
-        grad = parameter.grad
-        if grad is None:
+        source = sources[name]
+        if source is None:
             continue
+        grad = getattr(parameter, source)
         full = grad.full_tensor() if hasattr(grad, "full_tensor") else grad
 
         def record(value=full, key=name, number=index):

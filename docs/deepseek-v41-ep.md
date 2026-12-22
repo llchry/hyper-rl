@@ -7,7 +7,7 @@
 | TC01 `single` 单卡 | 已有 Tiny 4L4E | DP1、EP1 | DP1 | 验证单卡采样、奖励、更新与回灌。单卡无法验证跨卡专家通信 |
 | TC02 `eight` 单机八卡 | Flash 3L16E | DP8、EP4、EDP 分片 2 | DP8 | 两个四卡专家组，各 rank 负责每层 4 个路由专家 |
 | TC03 `dual` 双机各八卡 | Flash 3L16E | DP16、EP16、EDP 分片 1 | 每台 DP8 | 同一专家组横跨两台主机，各 rank 负责每层 1 个路由专家 |
-| TC04 `parity` 单机八卡 | Flash 2L16E | DP8、EP1 对 EP8 | 无采样 | 固定输入下的 logits、NLL 和梯度，EP8 每卡每层 2 个专家 |
+| TC04 `parity` 单机八卡 | Flash 3L16E | DP8、EP1 对 EP8 | 无采样 | 固定输入下的 logits、NLL 和梯度，EP8 每卡每层 2 个专家 |
 | TC05 `deep` 单机八卡，可选 | Flash 4L8E | DP8、EP8 | DP8 | 每卡每层 1 个路由专家，连续四层路由和反向传播 |
 
 GRPO 场景训练和推理均用 TP1。EP 复用训练设备。每个 rank 每步取一个问题，每题采样两条回复，使用 GSM8K 真实奖励、参考模型、GRPO 反向传播和优化器。每步用 `full_gather` 发布策略并回读 vLLM 版本。这里验证训练 EP，vLLM 侧 `enable_expert_parallel=false`。默认关闭评估及最终 checkpoint，保留日志、配置和指标。两步只能验收短流程，不能证明收敛或原始全层模型可运行。
@@ -61,7 +61,7 @@ bash scripts/run_deepseek_v41_rl.sh single --run-id tiny01 --summary
 
 ## 3. 单机八卡 Flash
 
-TC02、TC03 共用一份 3L16E。前两层只有滑窗注意力，Ascend V4.1 的缓存分配还需要第 3 层的长 KV 和索引缓存。旧 2L16E 会触发 `AscendSlidingWindowMLASpec` 缺少 `kv_cache_specs` 的错误，请保留给 TC04。新目录保留前三层、每层编号 0 到 15 的专家及对应路由权重和偏置。保留隐藏维度、专家宽度、共享专家和原始 top-k，去掉 Engram 表及其投影。脚本借助 HyperParallel 反量化选中的权重，训练和 vLLM 共用同一份导出分片。无需手工切成 8 或 16 份。原模型、输出目录和日志目录要相互独立。已有同格式的裁剪产物时跳过 `prepare`。
+TC02、TC03 和 TC04 共用一份 3L16E。前两层只有滑窗注意力，Ascend V4.1 的缓存分配还需要第 3 层的长 KV 和索引缓存。旧 2L16E 会触发 `AscendSlidingWindowMLASpec` 缺少 `kv_cache_specs` 的错误，不适用于这三个用例。新目录保留前三层、每层编号 0 到 15 的专家及对应路由权重和偏置。保留隐藏维度、专家宽度、共享专家和原始 top-k，去掉 Engram 表及其投影。脚本借助 HyperParallel 反量化选中的权重，训练和 vLLM 共用同一份导出分片。无需手工切成 8 或 16 份。原模型、输出目录和日志目录要相互独立。已有同格式的裁剪产物时跳过 `prepare`。
 
 ~~~bash
 unset ENGRAM_ASSETS
@@ -186,17 +186,19 @@ PY
 
 ## 7. 同一份 Flash 做 EP1 与 EP8 数值对照
 
-这是额外的单机八卡计算正确性检查。复用原有 2L16E 和原始数据。若尚未准备，请先设置下面的目录并执行 `bash scripts/run_deepseek_v41_ep.sh prepare --source "$SOURCE" --profile 2l16e`。两个进程组依次在同一台八卡设备上跑，保持 DP8、TP1、种子、样本顺序和初始权重不变，仅改变专家并行度。不要用单卡 Tiny 的结果做参照。安排独立的可写结果空间。EP1 会保留 FP32 梯度和 logits 二进制，梯度文件约占有梯度参数总数乘 4 字节，建议 2L16E 为对照结果额外预留 30 GB。每次还原一个完整参数梯度，峰值显存可能高于训练。目录中包含敏感的模型衍生数据，请控制访问范围。
+这是额外的单机八卡计算正确性检查。复用 TC02 的 3L16E 和原始数据。若尚未准备，请先设置下面的目录并执行 `bash scripts/run_deepseek_v41_ep.sh prepare --source "$SOURCE" --profile 3l16e`。两个进程组依次在同一台八卡设备上跑，保持 DP8、TP1、种子、样本顺序和初始权重不变，仅改变专家并行度。不要用单卡 Tiny 的结果做参照。安排独立的可写结果空间。EP1 会保留 FP32 梯度和 logits 二进制，梯度文件约占有梯度参数总数乘 4 字节，建议 3L16E 为对照结果额外预留 40 GB。每次还原一个完整参数梯度，峰值显存可能高于训练。目录中包含敏感的模型衍生数据，请控制访问范围。
 
 ~~~bash
 unset ENGRAM_ASSETS
 export RL_ST_DEVICES=0,1,2,3,4,5,6,7
 export RL_ST_TIMEOUT=10800
-export DS_EP_CROP=/models/crops/flash-2l16e
+export DS_EP_CROP=/models/crops/flash-3l16e
 bash scripts/run_deepseek_v41_ep.sh parity
 ~~~
 
 TC04 的 `ep8/rank*.json` 按层区分首次前向和激活重算。`calls`、`rows` 只统计反向前的专家调用和路由行数。每层首次前向的组内行数必须等于组内输入 token 总数乘 TopK。`recompute_calls`、`recompute_rows` 单独记录反向期间重放的专家调用。通信统计仍覆盖整个计算过程。若旧报告只有累计行数，请重新执行 `parity`，不要将累计值直接除以 2。
+
+反向完成后先调用 `hsdp_sync_stream()`，按 HyperParallel 的顺序优先读取 FP32 `main_grad`，没有时读取 `grad`。每侧的 `gradient_sources.json` 记录各参数的来源，`phase-1.log` 中查找 `DS_EP_GRADS` 查看数量。若旧报告的 `gradients.json` 为空，需要重新运行两组计算。
 
 从终端打印的 `DS_EP_RESULT` 找到 `v41-parity-ep8-*` 目录。每 rank 一条固定 prompt，核对 token ID 和 attention mask 的 SHA256。在 eval 模式开启自动求导，不采样、不更新参数。使用同一串 token 作为下一词标签，对每个 rank 的平均负对数似然 NLL 做反传。这里验证模型计算一致性，GRPO 奖励与策略更新另由前三个场景验证。
 

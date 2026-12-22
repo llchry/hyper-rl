@@ -381,6 +381,56 @@ def test_parity_first_pass_routes(recompute):
     assert x.grad is not None and expert.weight.grad is not None
 
 
+def test_parity_flash_profile(tmp_path, monkeypatch):
+    """TC04 consumes the same three-layer actor as TC02 without starting vLLM."""
+    from tests.st.test_deepseek_v41_ep import _setup
+
+    _inputs(tmp_path)
+    root = _compact_pair(tmp_path, "3l16e", monkeypatch)
+    for key, value in {"DS_EP_CROP": root, "RL_ST_DATA": tmp_path, "RL_ST_RESULT_ROOT": tmp_path,
+                       "DS_EP": 8, "DS_EP_PARITY": 1, "RL_ST_DEVICES": "0,1,2,3,4,5,6,7"}.items():
+        monkeypatch.setenv(key, str(value))
+    _, _, ep, actor, _ = _setup(monkeypatch, rollout=False)
+    assert (ep, actor["num_hidden_layers"], actor["n_routed_experts"]) == (8, 3, 16)
+    manifest = rl.read_json(root / "crop.json")
+    rl.save_json(root / "crop.json", dict(manifest, profile="2l16e"))
+    with pytest.raises(AssertionError, match="Expected 3l16e"):
+        _setup(monkeypatch, rollout=False)
+
+
+def test_parity_gradient_sources(tmp_path, monkeypatch):
+    """Use synchronized FP32 main gradients, with a regular gradient fallback."""
+    from tests.st import _v41_parity as parity
+
+    model = torch.nn.Linear(2, 1)
+    model.bias.grad = torch.ones_like(model.bias)
+    model.bias.main_grad = None
+    sync = []
+
+    def finish():
+        sync.append(True)
+        model.weight.main_grad = torch.tensor([[3., 4.]])
+
+    monkeypatch.setattr(parity, "hsdp_sync_stream", finish)
+    monkeypatch.setattr(parity.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(parity.dist, "get_world_size", lambda: 1)
+    monkeypatch.setattr(parity.dist, "all_gather_object", lambda out, data: out.__setitem__(0, data))
+    monkeypatch.setattr(parity, "run_synchronized", lambda label, func: func())
+    for degree in (1, 8):
+        folder = tmp_path / f"ep{degree}"
+        folder.mkdir()
+        if degree == 8:
+            model.weight.grad = torch.zeros_like(model.weight)
+        parity._gradients(model, folder, degree == 1)
+        assert rl.read_json(folder / "gradient_sources.json") == {"weight": "main_grad", "bias": "grad"}
+        result = rl.read_json(folder / "gradients.json")
+        assert result["weight"]["norm"] == 5 and result["weight"]["relative_l2"] == 0
+        assert result["bias"]["norm"] == 1
+    assert len(sync) == 2
+    with pytest.raises(AssertionError, match="No main_grad or grad"):
+        parity._gradients(torch.nn.Linear(2, 1), folder, False)
+
+
 def test_gradient_comparison(tmp_path):
     """Compare raw gradient values and reject truncated or nonfinite inputs."""
     from tests.st._v41_parity import _compare_tensor
@@ -412,11 +462,12 @@ def test_parity_decision(tmp_path, fault):
                        input_sha256=str(rank), tokens=2, log_probs=[-1.0], logit_shape=[1, 2, 10],
                        logits={"relative_l2": 0.2 if fault == "logits" else 0},
                        nll=1.1 if ep == 8 and fault == "nll" else 1.0)
+            row["layers"]["mlp3"] = dict(row["layers"]["mlp"])
             for stats in row["layers"].values():
                 stats.update(rows=24 if fault == "duplicate_routes" else 12, experts=2,
                              local_weights={"gate_up_proj": [2, 4, 2], "down_proj": [2, 2, 2]})
             rl.save_json(folder / f"rank{rank}.json", row)
-    actor = {"num_hidden_layers": 2, "n_routed_experts": 16, "num_experts_per_tok": 6}
+    actor = {"num_hidden_layers": 3, "n_routed_experts": 16, "num_experts_per_tok": 6}
     if fault == "ok":
         check_parity(tmp_path, actor)
         assert rl.read_json(tmp_path / "parity.json")["passed"]
