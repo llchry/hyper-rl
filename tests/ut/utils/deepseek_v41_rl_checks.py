@@ -357,6 +357,30 @@ def test_local_traffic_insufficient(phase):
         rl.check_traffic(reports, cross_host=True)
 
 
+@pytest.mark.parametrize("recompute", [False, True])
+def test_parity_first_pass_routes(recompute):
+    """Count only the original dispatch, even when backward replays an expert."""
+    from torch.utils.checkpoint import checkpoint
+    from tests.st._deepseek_v41_ep_worker import _observe
+    from tests.st._v41_parity import _backward_with_route_counts
+
+    stats = {"calls": 0, "rows": 0, "backward": 0}
+    expert = torch.nn.Linear(2, 2, bias=False)
+    x = torch.ones(594, 2, requires_grad=True)
+
+    def block(inputs):
+        return expert(inputs).sin()
+
+    with expert.register_forward_hook(_observe(stats)):
+        output = checkpoint(block, x, use_reentrant=False) if recompute else block(x)
+        _backward_with_route_counts(output.sum(), {"layers": {"mlp": stats}})
+    assert stats["rows"] * 8 == 4752
+    assert stats["calls"] == stats["backward"] == 1
+    assert stats["recompute_calls"] == int(recompute)
+    assert stats["recompute_rows"] == (594 if recompute else 0)
+    assert x.grad is not None and expert.weight.grad is not None
+
+
 def test_gradient_comparison(tmp_path):
     """Compare raw gradient values and reject truncated or nonfinite inputs."""
     from tests.st._v41_parity import _compare_tensor
@@ -372,7 +396,7 @@ def test_gradient_comparison(tmp_path):
         _compare_tensor(torch.tensor([float("nan")]), path, False)
 
 
-@pytest.mark.parametrize("fault", ["ok", "logits", "nll", "gradients"])
+@pytest.mark.parametrize("fault", ["ok", "logits", "nll", "gradients", "duplicate_routes"])
 def test_parity_decision(tmp_path, fault):
     """Verify that forward, loss and gradient errors independently reject a run."""
     from tests.st.deepseek_v41_ep import check_parity
@@ -389,12 +413,14 @@ def test_parity_decision(tmp_path, fault):
                        logits={"relative_l2": 0.2 if fault == "logits" else 0},
                        nll=1.1 if ep == 8 and fault == "nll" else 1.0)
             for stats in row["layers"].values():
-                stats.update(rows=12, experts=2, local_weights={"gate_up_proj": [2, 4, 2], "down_proj": [2, 2, 2]})
+                stats.update(rows=24 if fault == "duplicate_routes" else 12, experts=2,
+                             local_weights={"gate_up_proj": [2, 4, 2], "down_proj": [2, 2, 2]})
             rl.save_json(folder / f"rank{rank}.json", row)
     actor = {"num_hidden_layers": 2, "n_routed_experts": 16, "num_experts_per_tok": 6}
     if fault == "ok":
         check_parity(tmp_path, actor)
         assert rl.read_json(tmp_path / "parity.json")["passed"]
     else:
-        with pytest.raises(AssertionError, match="parity failed"):
+        message = "expected 96 routes" if fault == "duplicate_routes" else "parity failed"
+        with pytest.raises(AssertionError, match=message):
             check_parity(tmp_path, actor)

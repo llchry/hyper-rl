@@ -76,6 +76,17 @@ def _gradients(model, folder: Path, reference: bool):
         save_json(folder / "gradients.json", results)
 
 
+def _backward_with_route_counts(loss, report):
+    """Keep first-pass routes separate from expert forwards replayed by checkpointing."""
+    layers = report["layers"]
+    first = {name: (stats["calls"], stats["rows"]) for name, stats in layers.items()}
+    loss.backward()
+    for name, stats in layers.items():
+        calls, rows = first[name]
+        stats.update(recompute_calls=stats["calls"] - calls, recompute_rows=stats["rows"] - rows,
+                     calls=calls, rows=rows)
+
+
 def parity(trainer, report, folder):
     """Use identical next-token targets, one sequence per rank and a fixed mean NLL."""
     trainer.residency.move(offload=False)
@@ -97,7 +108,7 @@ def parity(trainer, report, folder):
     with model.register_forward_hook(capture):
         values = actor.sequence_log_probs(ids.to(trainer.device), mask.to(trainer.device))[0].float()
     loss = -values.mean()
-    loss.backward()
+    _backward_with_route_counts(loss, report)
     require(len(captured) == 1 and captured[0].shape[:2] == ids.shape, "Missing dense vocabulary logits")
     path = folder.parent / "ep1" / f"logits-{report['rank']}.bin"
     report["logit_shape"] = list(captured[0].shape)

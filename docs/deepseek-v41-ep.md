@@ -196,6 +196,8 @@ export DS_EP_CROP=/models/crops/flash-2l16e
 bash scripts/run_deepseek_v41_ep.sh parity
 ~~~
 
+TC04 的 `ep8/rank*.json` 按层区分首次前向和激活重算。`calls`、`rows` 只统计反向前的专家调用和路由行数。每层首次前向的组内行数必须等于组内输入 token 总数乘 TopK。`recompute_calls`、`recompute_rows` 单独记录反向期间重放的专家调用。通信统计仍覆盖整个计算过程。若旧报告只有累计行数，请重新执行 `parity`，不要将累计值直接除以 2。
+
 从终端打印的 `DS_EP_RESULT` 找到 `v41-parity-ep8-*` 目录。每 rank 一条固定 prompt，核对 token ID 和 attention mask 的 SHA256。在 eval 模式开启自动求导，不采样、不更新参数。使用同一串 token 作为下一词标签，对每个 rank 的平均负对数似然 NLL 做反传。这里验证模型计算一致性，GRPO 奖励与策略更新另由前三个场景验证。
 
 | 结果 | 默认验收阈值 |
