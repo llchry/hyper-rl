@@ -175,12 +175,14 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob("step-*.json")):
         print(path.name, r["rank"], r["group"], r["layers"])
         for phase, t in r["traffic"].items():
             pairs = list(zip(r["group"], t["sent"]))
-            print(phase, "remote", sum(n for p, n in pairs if p != r["rank"]),
+            print(phase, t["calls"], t.get("paths"), "remote", sum(n for p, n in pairs if p != r["rank"]),
                   "cross-host", sum(n for p, n in pairs if ranks[p]["host"] != r["host"]))
 PY
 ~~~
 
-逐层观察专家实际调用时 `gate_up_proj`、`down_proj` 本地张量的首维，并核对路由、专家输出的反向钩子。测试进程临时观测固定版本 HyperParallel 的 `_EPAllToAllUneven`。正常返回后按 EP 组统计浮点发送和接收，排除整数元数据。反向仅统计其 autograd backward 触发的逆向交换，激活重算仍归入前向。每组逐对核对发送与接收行数，每步两个方向都必须发生非本卡传输，双机还要求跨主机传输。统计包含训练阶段的前向重算，不能用来估算网络带宽。若底层版本改用其他通信实现，缺少此证据会导致验收失败。
+逐层观察专家实际调用时 `gate_up_proj`、`down_proj` 本地张量的首维，并核对路由、专家输出的反向钩子。测试进程观测 HyperParallel 的 `Uneven` 和 `Padded` 两种 eager All-to-All 实现。前向、反向各在对应函数成功返回后计数，排除整数元数据和填充行。激活重算归入前向。每组逐对核对发送与接收行数，每步两个方向都必须发生非本卡传输，双机还要求跨主机传输。行数不能用来估算网络带宽。
+
+若验收报 `No forward EP exchange`，保留旧结果，更新脚本后用新的 `--run-id` 重新跑两步。单独执行 `--summary` 无法补采数据。检查 `DS_EP_PROBE`、`DS_EP_INIT` 和 `DS_RL_STEP`，以及每步的 `ep_backend`、`traffic.forward.paths` 和 `traffic.backward.paths`。路径记录进程组后端和实际命中的实现。若仍无记录，需结合 `result.json` 中的版本及实际通信实现排查，不能判为通过。
 
 ## 7. 同一份 Flash 做 EP1 与 EP8 数值对照
 

@@ -205,6 +205,39 @@ def test_swa_only_crop(tmp_path, monkeypatch):
         rl.preflight(root, tmp_path, 4, rollout=True, profile="3l16e")
 
 
+@pytest.mark.parametrize("backend,kind", [("undefined", "Padded"), ("hccl", "Uneven")])
+def test_exchange_probe(monkeypatch, backend, kind):
+    """Exercise HP autograd in both eager paths with a simulated two-peer transport."""
+    from hyper_parallel.distributed.expert_parallel.collectives import ep_all_to_all
+    from tests.st._v41_collectives import ExchangeProbe, reset_traffic
+
+    group = object()
+    report = {"ep": 2, "group": [0, 1]}
+    dist = torch.distributed
+    monkeypatch.setattr(dist, "get_backend", lambda group: backend)
+    monkeypatch.setattr(dist, "get_process_group_ranks", lambda g: [0, 1] if g is group else [0, 2])
+    monkeypatch.setattr(dist, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr(dist, "all_to_all_single", lambda out, x, group: out.fill_(1))
+    monkeypatch.setattr(dist, "all_to_all", lambda out, x, group: [t.fill_(1) for t in out])
+    probe = ExchangeProbe(report)
+    try:
+        x = torch.ones(3, 2, requires_grad=True)
+        ep_all_to_all(x.long(), [1, 2], [1, 1], group)
+        ep_all_to_all(x, [1, 2], [1, 1], object())
+        assert report["traffic"]["forward"]["calls"] == 0
+        ep_all_to_all(x, [1, 2], [1, 1], group).sum().backward()
+        for phase, sent, received in [("forward", [1, 2], [1, 1]), ("backward", [1, 1], [1, 2])]:
+            row = report["traffic"][phase]
+            assert (row["calls"], row["sent"], row["received"]) == (1, sent, received)
+            assert next(iter(row["paths"])).endswith(kind)
+        reset_traffic(report)
+        assert all(not row["calls"] and not row["paths"] for row in report["traffic"].values())
+    finally:
+        probe.remove()
+    ep_all_to_all(x, [1, 2], [1, 1], group)
+    assert report["traffic"]["forward"]["calls"] == 0
+
+
 def test_compact_guards(tmp_path, monkeypatch):
     """Reject the wrong crop and oversize checkpoints even for parity-only runs."""
     _inputs(tmp_path)

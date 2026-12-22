@@ -70,7 +70,7 @@ def _observe_training(trainer, output: Path, handles: list) -> None:
 
         run_synchronized("save GRPO evidence", persist)
         print(f"DS_RL_STEP rank={rank} step={step} policy={report['sampled_version']}->{report['served_version']} "
-              f"layers={report['layers']}", flush=True)
+              f"traffic={report.get('traffic')} layers={report['layers']}", flush=True)
         for layer in report["layers"].values():
             layer.update(rows=0, calls=0, backward=0)
             layer.pop("local_weights", None)

@@ -55,7 +55,8 @@ def _attach(trainer: Any, ep: int, handles: list, world: int = CASE.world, *, pr
               "group": [rank], "ep_rank": 0, "layers": {}}
     if ep > 1:
         group = mesh.fsdp_moe_mesh.get_group("ep")
-        report.update(group=dist.get_process_group_ranks(group), ep_rank=dist.get_rank(group))
+        report.update(group=list(dist.get_process_group_ranks(group)), ep_rank=dist.get_rank(group),
+                      ep_backend=str(dist.get_backend(group)))
         for name, module in trainer.actor.actor_model.named_modules():
             if not name.endswith(".mlp") or not hasattr(module, "shared_experts"):
                 continue
