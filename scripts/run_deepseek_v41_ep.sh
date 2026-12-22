@@ -55,6 +55,15 @@ PY
         shift
         exec python -m tests.st._deepseek_v41_crop --output "$DS_EP_CROP" "$@"
         ;;
+    repair-indexer)
+        exec python - <<'PY'
+from pathlib import Path
+import os
+from tests.st.deepseek_v41_ep import repair_indexer
+
+repair_indexer(Path(os.environ["DS_EP_CROP"]))
+PY
+        ;;
     check)
         exec python - <<'PY'
 from pathlib import Path
@@ -79,7 +88,7 @@ PY
     *)
         echo 'Usage: bash scripts/run_deepseek_v41_ep.sh prepare --source DIR [--profile 3l16e|2l16e|4l8e]'
         echo '       bash scripts/run_deepseek_v41_ep.sh prepare --source DIR --layers N [--actor-only]'
-        echo '       bash scripts/run_deepseek_v41_ep.sh doctor|check|compare|parity|rl|rl-ep|both'
+        echo '       bash scripts/run_deepseek_v41_ep.sh doctor|repair-indexer|check|compare|parity|rl|rl-ep|both'
         exit 2
         ;;
 esac

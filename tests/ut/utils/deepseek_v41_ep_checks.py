@@ -132,7 +132,7 @@ def test_native_prefix() -> None:
     assert "quantization_config" not in result and "quantization_config" in source
     assert result["n_routed_experts"] == 384
     assert result["text_config"]["engram_num_embeddings"] == []
-    assert result["text_config"]["candidate_source_layer_id"] == -1
+    assert result["text_config"]["candidate_source_layer_id"] == 2
     assert result["text_config"]["compress_ratios"] == [0]
 
 

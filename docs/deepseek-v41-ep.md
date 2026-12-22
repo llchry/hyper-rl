@@ -79,6 +79,19 @@ bash scripts/run_deepseek_v41_rl.sh eight --run-id flash08-3l --summary
 
 `crop.json` 的 `weight_bytes` 是单份实际张量字节数。按原始维度估计 3L16E 约 7.2 GB，2L16E 约 5.6 GB，4L8E 约 6.2 GB。导出和启动预检按十进制 8 GB 限制权重。TP1 下每个推理副本仍需完整权重。优化器、激活、KV 缓存及通信缓冲会额外占用内存，权重通过预检不保证训练峰值低于 8 GB。
 
+### 修复已有 3L16E 或 4L8E 的 EZ0026
+
+若 Worker 报 `candidate_topk_blocks` 为 0，请先停掉使用该目录的任务。将 `DS_EP_CROP` 指向旧裁剪目录，确保 `crop.json` 中的原始模型路径可读。跳过 `prepare`，执行以下命令。双机本地副本各修一次，共享目录只需一次。TC05 将 `eight` 改为 `deep`。
+
+~~~bash
+bash scripts/run_deepseek_v41_ep.sh repair-indexer
+bash scripts/run_deepseek_v41_rl.sh eight --run-id tc02_v5 --check
+bash scripts/run_deepseek_v41_rl.sh eight --run-id tc02_v5 --steps 2
+bash scripts/run_deepseek_v41_rl.sh eight --run-id tc02_v5 --summary
+~~~
+
+修复命令只将 `vllm/config.json` 中旧的 `candidate_source_layer_id=-1`、`candidate_topk_blocks=0` 恢复为原始 Flash 的值，保留 actor 配置和全部权重。Ascend 按索引层编号是否大于候选来源层编号决定是否过滤，保留原始边界可以让前几层继续使用无候选过滤模式。该模式仍要求块数在 64 到 2048 之间且为 64 的倍数。
+
 ## 4. 双机十六卡 Flash
 
 两台机器使用相同提交、运行时、原始权重、裁剪产物和训练文件。建议通过共享挂载让两机能访问相同绝对路径，包括 `crop.json` 中的源目录。非共享环境必须保留软链接目标，确认两机权重内容一致。脚本比对数据、tokenizer、模型配置和权重索引摘要，未逐个哈希大型权重分片。

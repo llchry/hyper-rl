@@ -39,7 +39,8 @@ def _compact_pair(root, profile, monkeypatch):
     layers, experts = crop.PROFILES[profile]
     text = rl.read_json(root / "config.json")["text_config"]
     text.update(hidden_size=8, engram_layer_ids=[1], engram_num_embeddings=[3], compress_ratios=[0, 0] + [2] * 38,
-                kv_source_layer_ids=[2], index_source_layer_ids=[2], candidate_source_layer_id=-1)
+                kv_source_layer_ids=[2], index_source_layer_ids=[2], candidate_source_layer_id=20,
+                candidate_topk_blocks=2048)
     original = {"text_config": text, "architectures": [rl.ARCH], "model_type": "deepseek_v41"}
     rl.save_json(root / "config.json", original)
     (root / "tokenizer.json").write_text("{}")
@@ -136,6 +137,34 @@ def test_export_budget(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="exceeds"):
         _compact_pair(tmp_path, "2l16e", monkeypatch)
     assert not (tmp_path / "2l16e/crop.json").exists()
+
+
+@pytest.mark.parametrize("profile", ["3l16e", "4l8e"])
+def test_indexer_repair(tmp_path, monkeypatch, profile):
+    """Preserve Ascend mode 3 for early indexers and repair only known broken crops."""
+    from tests.st.deepseek_v41_ep import repair_indexer
+
+    _inputs(tmp_path)
+    root = _compact_pair(tmp_path, profile, monkeypatch)
+    path = root / "vllm/config.json"
+    actor = (root / "actor/config.json").read_bytes()
+    expected = rl.read_json(path)
+    text = expected["text_config"]
+    assert max(text["index_source_layer_ids"]) < text["candidate_source_layer_id"] == 20
+    assert text["candidate_topk_blocks"] == 2048
+    for boundary, blocks in [(-1, 2048), (20, 63), (20, 2112), (-1, 0)]:
+        broken = dict(text, candidate_source_layer_id=boundary, candidate_topk_blocks=blocks)
+        rl.save_json(path, dict(expected, text_config=broken))
+        with pytest.raises(AssertionError, match="repair-indexer"):
+            rl.preflight(root, tmp_path, 8, rollout=True)
+        if blocks:
+            with pytest.raises(AssertionError, match="candidate_topk_blocks"):
+                repair_indexer(root)
+    repair_indexer(root)
+    repair_indexer(root)
+    assert rl.read_json(path) == expected
+    assert (root / "actor/config.json").read_bytes() == actor
+    rl.preflight(root, tmp_path, 8, rollout=True)
 
 
 def test_swa_only_crop(tmp_path, monkeypatch):

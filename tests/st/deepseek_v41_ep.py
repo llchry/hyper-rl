@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pyarrow.parquet as pq
 
@@ -83,12 +84,48 @@ def _check_compact(folder: Path, text: dict, manifest: dict) -> None:
                 require(handle.get_slice(key).get_shape() == shape, f"Wrong router shape for {key}")
 
 
-def _check_rollout_cache(native: dict) -> None:
+def _check_rollout_cache(native: dict, original: dict) -> None:
     """Ascend V4.1 allocates SWA pages alongside long KV and indexer pages."""
     compressed = {i for i, ratio in enumerate(native.get("compress_ratios", [])) if ratio > 0}
     sources = compressed.intersection(native.get("kv_source_layer_ids", []))
     require(sources and sources.issubset(native.get("index_source_layer_ids", [])),
             "V4.1 rollout needs compressed KV and indexer layers. Prepare --profile 3l16e in a new DS_EP_CROP")
+    blocks = native.get("candidate_topk_blocks")
+    boundary = native.get("candidate_source_layer_id")
+    require(isinstance(blocks, int) and 0 < blocks <= 2048 and blocks % 64 == 0
+            and isinstance(boundary, int) and 0 <= boundary < original["num_hidden_layers"]
+            and blocks == original.get("candidate_topk_blocks")
+            and boundary == original.get("candidate_source_layer_id"),
+            "Invalid candidate_topk_blocks or candidate_source_layer_id. "
+            "Run bash scripts/run_deepseek_v41_ep.sh repair-indexer")
+
+
+def repair_indexer(root: Path) -> None:
+    """Restore only the legacy -1/0 pair, leaving actor and weight files untouched."""
+    manifest = read_json(root / "crop.json")
+    profile = manifest.get("profile")
+    require(profile in ("3l16e", "4l8e"), "Expected a 3l16e or 4l8e rollout crop")
+    original = read_json(Path(manifest["source"]) / "config.json")["text_config"]
+    path = root / "vllm/config.json"
+    require(not path.is_symlink() and path.resolve().parent == root.resolve() / "vllm",
+            "Expected a local vllm/config.json")
+    config = read_json(path)
+    native = config["text_config"]
+    require((native["num_hidden_layers"], native["n_routed_experts"]) == PROFILES[profile],
+            "Unexpected rollout dimensions")
+    if (native["candidate_source_layer_id"], native["candidate_topk_blocks"]) != (-1, 0):
+        _check_rollout_cache(native, original)
+        print("Indexer configuration already matches the source")
+        return
+    for key in ("candidate_source_layer_id", "candidate_topk_blocks"):
+        native[key] = original[key]
+    _check_rollout_cache(native, original)
+    with TemporaryDirectory(dir=path.parent) as staging:
+        updated = Path(staging) / path.name
+        save_json(updated, config)
+        updated.chmod(path.stat().st_mode & 0o777)
+        updated.replace(path)
+    print(f"Restored candidate settings from the original Flash config in {path}")
 
 
 def preflight(root: Path, data: Path, ep: int, *, rollout: bool, world: int = CASE.world,
@@ -113,7 +150,7 @@ def preflight(root: Path, data: Path, ep: int, *, rollout: bool, world: int = CA
         native = _checkpoint(root / "vllm")["text_config"]
         check_dimensions(native, original, manifest["layers"])
         if manifest.get("profile"):
-            _check_rollout_cache(native)
+            _check_rollout_cache(native, original)
             _check_compact(root / "vllm", native, manifest)
             require(read_json(root / "actor" / INDEX) == read_json(root / "vllm" / INDEX), "Weight indices differ")
         require((root / "actor/tokenizer.json").read_bytes() == (root / "vllm/tokenizer.json").read_bytes(),

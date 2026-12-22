@@ -75,8 +75,8 @@ def _native_config(original: dict, layers: int) -> dict:
         ]
     for key in ("engram_layer_ids", "kv_source_layer_ids", "index_source_layer_ids"):
         text[key] = [index for index in text[key] if index < layers]
-    if text["candidate_source_layer_id"] >= layers:
-        text.update(candidate_source_layer_id=-1, candidate_topk_blocks=0)
+    # Keep the original candidate boundary even outside the prefix. Ascend compares
+    # index_source > candidate_source and validates the block count even in mode 3.
     text.update(compress_ratios=text["compress_ratios"][:layers], num_nextn_predict_layers=0,
                 dspark_target_layer_ids=[])
     return config
