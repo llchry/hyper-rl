@@ -211,6 +211,19 @@ TC04 的 `ep8/rank*.json` 按层区分首次前向和激活重算。`calls`、`r
 
 相对 L2 以 EP1 为基准。阈值是本用例建议的初始筛查值，尚未在目标设备上标定。若超限，先检查输入哈希、每层路由、首个超限的梯度张量，再用相同设置重复 EP1 评估运行间波动。
 
+### TC04 数值偏差定位
+
+已完成两组计算的 3L16E 结果可以离线重新汇总，无需 NPU 或原始权重。将 `D` 设为终端打印的 `DS_EP_RESULT` 目录。命令重新检查原始 rank 与梯度报告，更新 `comparison.json` 和 `parity.json`。数值超限仍返回非零退出码，请在失败后继续查看报告。
+
+~~~bash
+bash scripts/run_deepseek_v41_ep.sh parity-report "$D"
+cat "$D/parity.json"
+~~~
+
+`forward.over_atol` 为绝对误差大于 0.05 的预测位置数。`forward.ranks` 按 rank 给出最大误差及从 0 开始的预测位置 `worst_index`。每个位置预测下一枚 token。先看 `max_nll_delta`、`max_logit_relative_l2` 和 `failed_gradients`。即使 log-probability 超限，这些指标也会写入报告。
+
+新运行的 `ranks[].moe` 按层比较 MoE 输入、路由器原始 logits（`scores`）、按专家编号排序的路由权重以及 MoE 输出。`changed_tokens` 为 TopK 专家集合变化的 token 数，`first_changed` 为首个变化的输入位置。若集合发生变化，权重向量的差异也可能包含不同专家的贡献。旧运行缺少逐层记录，显示为 `null`。定位时寻找最早出现差异的阶段，逐层指标仅用于诊断。EP1 的参考激活与梯度一样需要限制访问。
+
 ## 8. TC05 可选的单机八卡四层训练
 
 在原始 Flash 上另导出前四层，每层选前 8 个路由专家。子 shell 内临时修改路径，退出后仍使用进入子 shell 前的路径。已准备好 4L8E 时跳过 prepare。

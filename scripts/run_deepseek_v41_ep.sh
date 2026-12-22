@@ -82,6 +82,17 @@ print(f"Input checks passed: layers={config['num_hidden_layers']} EP={ep} "
 PY
         ;;
     compare) target="$test_file::test_deepseek_v41_ep_forward" ;;
+    parity-report)
+        exec python - "${2:?Provide the 3L16E parity result directory}" <<'PY'
+from pathlib import Path
+import sys
+from tests.st.deepseek_v41_ep import check_parity
+
+root = Path(sys.argv[1]).resolve()
+check_parity(root, {"num_hidden_layers": 3, "n_routed_experts": 16, "num_experts_per_tok": 6})
+print((root / "parity.json").read_text(encoding="utf-8"))
+PY
+        ;;
     parity) export DS_EP=8 DS_EP_PARITY=1; target="$test_file::test_deepseek_v41_ep_parity" ;;
     rl) target="$test_file::test_deepseek_v41_ep_grpo" ;;
     rl-ep) export DS_VLLM_EP=1; target="$test_file::test_deepseek_v41_ep_grpo" ;;
@@ -89,6 +100,7 @@ PY
     *)
         echo 'Usage: bash scripts/run_deepseek_v41_ep.sh prepare --source DIR [--profile 3l16e|2l16e|4l8e]'
         echo '       bash scripts/run_deepseek_v41_ep.sh prepare --source DIR --layers N [--actor-only]'
+        echo '       bash scripts/run_deepseek_v41_ep.sh parity-report RESULT_DIR'
         echo '       bash scripts/run_deepseek_v41_ep.sh doctor|repair-rollout|repair-indexer|check|compare|parity|rl|rl-ep|both'
         exit 2
         ;;

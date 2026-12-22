@@ -446,7 +446,39 @@ def test_gradient_comparison(tmp_path):
         _compare_tensor(torch.tensor([float("nan")]), path, False)
 
 
-@pytest.mark.parametrize("fault", ["ok", "logits", "nll", "gradients", "duplicate_routes"])
+def test_moe_trace(tmp_path):
+    """Ignore top-k permutations but locate a changed expert set at a specific token."""
+    from contextlib import ExitStack
+    from tests.st._v41_parity import _moe_deltas, _trace_moe
+
+    class Gate(torch.nn.Module):
+        def forward(self, x):
+            return x, x[:, :2], torch.tensor([[2, 1], [0, 2]])
+
+    class Block(torch.nn.Module):
+        def forward(self, x):
+            return self.gate(x)[0] + self.shared_experts(x)
+
+    model = torch.nn.Module()
+    model.mlp = Block()
+    model.mlp.gate = Gate()
+    model.mlp.shared_experts = torch.nn.Identity()
+    (tmp_path / "ep1").mkdir()
+    with ExitStack() as stack:
+        traces = _trace_moe(model, stack)
+        model.mlp(torch.arange(6.).view(2, 3))
+    _moe_deltas(traces, tmp_path / "ep1", 0, True)
+    layer = traces["mlp"]
+    for key in ("ids", "weights"):
+        layer[key] = layer[key].flip(-1)
+    row = _moe_deltas(traces, tmp_path / "ep8", 0, False)["mlp"]
+    assert row["changed_tokens"] == 0 and row["weights"]["relative_l2"] == 0
+    layer["ids"][1, 0] = 1
+    row = _moe_deltas(traces, tmp_path / "ep8", 0, False)["mlp"]
+    assert row["changed_tokens"] == row["first_changed"] == 1
+
+
+@pytest.mark.parametrize("fault", ["ok", "logits", "nll", "gradients", "duplicate_routes", "log_probs"])
 def test_parity_decision(tmp_path, fault):
     """Verify that forward, loss and gradient errors independently reject a run."""
     from tests.st.deepseek_v41_ep import check_parity
@@ -463,6 +495,8 @@ def test_parity_decision(tmp_path, fault):
                        logits={"relative_l2": 0.2 if fault == "logits" else 0},
                        nll=1.1 if ep == 8 and fault == "nll" else 1.0)
             row["layers"]["mlp3"] = dict(row["layers"]["mlp"])
+            if fault == "log_probs" and rank == 5 and ep == 8:
+                row["log_probs"] = [-1.5914764404296875]
             for stats in row["layers"].values():
                 stats.update(rows=24 if fault == "duplicate_routes" else 12, experts=2,
                              local_weights={"gate_up_proj": [2, 4, 2], "down_proj": [2, 2, 2]})
@@ -475,3 +509,8 @@ def test_parity_decision(tmp_path, fault):
         message = "expected 96 routes" if fault == "duplicate_routes" else "parity failed"
         with pytest.raises(AssertionError, match=message):
             check_parity(tmp_path, actor)
+        if fault == "log_probs":
+            result = rl.read_json(tmp_path / "parity.json")
+            assert not result["passed"] and result["forward"]["over_atol"] == 1
+            assert result["forward"]["ranks"][5]["worst_index"] == 0
+            assert result["gradient_tensors"] == 1 and result["max_nll_delta"] == 0

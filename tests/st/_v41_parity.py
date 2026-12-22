@@ -14,6 +14,7 @@
 # ============================================================================
 """Deterministic teacher-forced EP parity without rollout, reward noise or optimizer steps."""
 
+from contextlib import ExitStack
 import hashlib
 from pathlib import Path
 
@@ -102,6 +103,52 @@ def _backward_with_route_counts(loss, report):
                      calls=calls, rows=rows)
 
 
+def _trace_moe(model, stack):
+    """Capture only the initial forward, before checkpoint replay or backward."""
+    traces = {}
+
+    def hooks(layer):
+        def gate(_module, inputs, output):
+            scores, weights, ids = output
+            layer.update(inputs=inputs[0].detach(), scores=scores.detach(),
+                         weights=weights.detach(), ids=ids.detach())
+
+        def mlp(_module, _inputs, output):
+            layer["outputs"] = output.detach()
+
+        return gate, mlp
+
+    for name, module in model.named_modules():
+        if name.split(".")[-1] == "mlp" and hasattr(module, "shared_experts"):
+            traces[name] = {}
+            gate, mlp = hooks(traces[name])
+            stack.enter_context(module.gate.register_forward_hook(gate))
+            stack.enter_context(module.register_forward_hook(mlp))
+    return traces
+
+
+def _moe_deltas(traces, folder, rank, reference):
+    """Compare routed sets independent of top-k ordering and align weights by expert ID."""
+    result = {}
+    for name, tensors in traces.items():
+        require(set(tensors) == {"inputs", "scores", "weights", "ids", "outputs"}, f"Missing MoE trace {name}")
+        local = {k: (v.to_local() if hasattr(v, "to_local") else v).cpu() for k, v in tensors.items()}
+        ids, order = local.pop("ids").sort(dim=-1)
+        local["weights"] = local["weights"].gather(-1, order)
+        prefix = folder.parent / "ep1" / f"moe-{rank}-{name}"
+        path = Path(f"{prefix}-ids.json")
+        metrics = {key: _compare_tensor(value.contiguous(), Path(f"{prefix}-{key}.bin"), reference)
+                   for key, value in local.items()}
+        if reference:
+            save_json(path, ids.tolist())
+            continue
+        expected = torch.tensor(read_json(path), dtype=ids.dtype)
+        require(ids.shape == expected.shape, f"Router shape changed at {name}")
+        changed = (expected != ids).any(dim=-1).reshape(-1).nonzero().flatten().tolist()
+        result[name] = dict(metrics, changed_tokens=len(changed), first_changed=changed[0] if changed else None)
+    return result
+
+
 def parity(trainer, report, folder):
     """Use identical next-token targets, one sequence per rank and a fixed mean NLL."""
     trainer.residency.move(offload=False)
@@ -120,7 +167,9 @@ def parity(trainer, report, folder):
         logits = outputs["logits"] if isinstance(outputs, dict) else outputs.logits
         captured.append(logits.detach())
 
-    with model.register_forward_hook(capture):
+    with ExitStack() as stack:
+        stack.enter_context(model.register_forward_hook(capture))
+        traces = _trace_moe(model, stack)
         values = actor.sequence_log_probs(ids.to(trainer.device), mask.to(trainer.device))[0].float()
     loss = -values.mean()
     _backward_with_route_counts(loss, report)
@@ -131,6 +180,10 @@ def parity(trainer, report, folder):
         "logit comparison", lambda: _compare_tensor(captured[0].contiguous(), path, report["ep"] == 1)
     )
     captured.clear()
+    report["moe"] = run_synchronized(
+        "MoE comparison", lambda: _moe_deltas(traces, folder, report["rank"], report["ep"] == 1)
+    )
+    traces.clear()
     report.update(input_sha256=digest, tokens=ids.shape[1], log_probs=values.detach().cpu().tolist(),
                   nll=float(loss.detach()), steps=1)
     _gradients(model, folder, report["ep"] == 1)

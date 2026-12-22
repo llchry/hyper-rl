@@ -273,17 +273,27 @@ def check_traffic(reports: list[dict], *, cross_host: bool) -> None:
             require(remote > 0, f"No remote {phase} payload in {group}")
 
 
-def compare(reference: list[dict], candidate: list[dict], output: Path, atol: float) -> None:
-    """Compare every next-token log probability on the same input on every rank."""
+def _log_prob_report(reference: list[dict], candidate: list[dict], atol: float) -> dict:
+    """Keep rank and zero-based prediction offsets without exporting prompt content."""
     require(math.isfinite(atol) and atol >= 0, "Invalid DS_EP_ATOL")
     deltas = []
+    ranks = []
     for base, test in zip(reference, candidate, strict=True):
         require(base["input_sha256"] == test["input_sha256"], f"Changed prompt on rank {base['rank']}")
         require(len(base["log_probs"]) == base["tokens"] - 1 == test["tokens"] - 1 > 0, "Invalid token count")
-        deltas.extend(abs(a - b) for a, b in zip(base["log_probs"], test["log_probs"], strict=True))
+        errors = [abs(a - b) for a, b in zip(base["log_probs"], test["log_probs"], strict=True)]
+        deltas.extend(errors)
+        ranks.append({"rank": base["rank"], "max_abs": max(errors), "worst_index": errors.index(max(errors)),
+                      "over_atol": sum(x > atol for x in errors)})
     require(bool(deltas) and all(map(math.isfinite, deltas)), "Empty or non-finite log-probability comparison")
-    result = {"tokens": len(deltas), "mean_abs": sum(deltas) / len(deltas), "max_abs": max(deltas),
-              "atol": atol, "passed": max(deltas) <= atol}
+    return {"tokens": len(deltas), "mean_abs": sum(deltas) / len(deltas), "max_abs": max(deltas),
+            "atol": atol, "passed": max(deltas) <= atol, "over_atol": sum(r["over_atol"] for r in ranks),
+            "ranks": ranks}
+
+
+def compare(reference: list[dict], candidate: list[dict], output: Path, atol: float) -> None:
+    """Compare every next-token log probability on the same input on every rank."""
+    result = _log_prob_report(reference, candidate, atol)
     save_json(output / "comparison.json", result)
     require(result["passed"], f"EP log-probability mismatch {result}")
 
@@ -304,12 +314,17 @@ def check_parity(output: Path, actor: dict) -> None:
     require(all(a["logit_shape"] == b["logit_shape"] for a, b in zip(base, test, strict=True)),
             "Logit shapes differ")
     logits = max(row["logits"]["relative_l2"] for row in test)
-    compare(base, test, output, 0.05)
-    passed = not failed and nll <= 0.01 and logits <= 0.01
+    forward = _log_prob_report(base, test, 0.05)
+    save_json(output / "comparison.json", forward)
+    passed = forward["passed"] and not failed and nll <= 0.01 and logits <= 0.01
+    ranks = [{"rank": b["rank"], "nll_delta": abs(a["nll"] - b["nll"]),
+              "logit_relative_l2": b["logits"]["relative_l2"], "moe": b.get("moe")}
+             for a, b in zip(base, test, strict=True)]
     save_json(output / "parity.json", {"passed": passed, "max_nll_delta": nll, "max_logit_relative_l2": logits,
               "gradient_tensors": len(gradients), "failed_gradients": failed,
-              "forward": read_json(output / "comparison.json")})
-    require(passed, f"EP8 parity failed: logits {logits}, NLL delta {nll}, gradients {failed}")
+              "forward": forward, "ranks": ranks})
+    require(passed, f"EP8 parity failed: log-prob max {forward['max_abs']}, logits {logits}, "
+            f"NLL delta {nll}, failed gradients {len(failed)}. See {output / 'parity.json'}")
 
 
 def check_metrics(rows: dict, steps: int) -> bool:
