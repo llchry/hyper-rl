@@ -1,0 +1,33 @@
+[project]
+name = "hyper-rl-ascend-gate"
+version = "0.1.0"
+requires-python = "==3.12.*"
+dependencies = [
+    "hyper-rl",
+    "hyper-parallel",
+    "pytest==9.1.1",
+    "pytest-cov==7.1.0",
+    "coverage==7.16.0",
+    "torch==2.10.0+cpu",
+    "torch-npu==2.10.0.post4",
+    "transformers==5.11.0",
+    "aiohttp",
+]
+
+[tool.uv]
+environments = ["sys_platform == 'linux' and platform_machine == 'aarch64'"]
+
+[tool.uv.sources]
+hyper-rl = { path = "../..", editable = true }
+hyper-parallel = { path = "../../.artifacts/hyper_parallel-1.2.0.dev20261128+gcb2dabb5-cp312-cp312-linux_aarch64.whl" }
+torch = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pypi-mirror"
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true

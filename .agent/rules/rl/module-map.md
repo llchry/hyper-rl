@@ -39,6 +39,7 @@ Paths below are relative to `` unless prefixed with `hyper_parallel/` or `tests/
 | Single-turn code | `examples/code/` | [Private tests and SandboxFusion](../../../examples/code/README.md) |
 | Repository Code Agent | `examples/swe_smith/` | [Recipes, images and launch](../../../examples/swe_smith/README.md), [implementation and acceptance](../../../docs/swe_smith.md) |
 | Weight publication and transport | `hyper_rl/weight_sync/` | [full_gather and IPC/HCCL](../../../docs/vllm_rollout.md) |
+| Two-host V4.1 rollout | `hyper_rl/trainer/build.py`, `hyper_rl/weight_sync/sync.py`, `hyper_rl/weight_sync/ipc.py` | [Node ownership and publication](../../../docs/rl-architecture.md), [GRPO scenarios](../../../docs/deepseek-v41-ep.md) |
 | Persistence and evaluation | `hyper_rl/trainer/checkpoint.py`, `hyper_rl/trainer/evaluation.py` | [Checkpoint and resume](../../../docs/architecture.md#checkpoint-与恢复) |
 | Metrics, failures and cleanup | `hyper_rl/utils/monitoring/`, `hyper_rl/utils/failure_reporting.py`, `hyper_rl/utils/process_cleanup.py` | [Runtime architecture](../../../docs/architecture.md) |
 | CPU thread budgets | `hyper_rl/utils/cpu_threads.py`, `hyper_rl/rollout/vllm.py` | [Consistency launcher](../../../examples/consistency/README.md#3-运行两步-rl-实验); pre-torchrun container resource detection and optional inference thread isolation |

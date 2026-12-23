@@ -2,7 +2,7 @@
 
 ## 1. 环境架构与依赖管理
 
-门禁沿用 `hyper-parallel` 的统一接入方式：**根目录单一 `pyproject.toml` + `uv.lock` 管理环境，门禁平台按阶段 `uv sync --locked` 后直接调用 `pytest`（ST 通过 `@arg_mark` marker 筛选），不再维护额外的包装启动脚本。**
+默认门禁沿用 `hyper-parallel` 的统一方式，按阶段同步根目录的 `pyproject.toml` 与 `uv.lock`，再用 `pytest` 的标记选择用例。需要按作业独立锁定环境时，参见第 6 节。
 
 执行节点负责在作业启动前加载昇腾驱动、CANN、算子包和 NNAL/ATB。已验证基线为 CANN `9.2.1` / `9.3.0.beta.2`；平台升级 CANN 后需重新验证依赖与设备运行时兼容性。
 
@@ -98,3 +98,44 @@ uv run --no-sync python -m pytest tests/st -m "platform_ascend910b and level1" -
 
 - **变更依赖时**：修改根目录 [pyproject.toml](../pyproject.toml)，运行 `uv lock --python 3.12`，分别验证 `.venv-cpu` 与 `.venv-npu` 同步与测试通过后，将 `pyproject.toml` 与 `uv.lock` 一并提交。
 - **发布前检查**：依次执行 `python .agent/scripts/check_agents_catalog.py`、pre-commit 检查（pylint / lizard / markdownlint）以及 `bash build.sh`。
+
+## 6. 按作业独立锁定环境
+
+[独立门禁脚本](ascend/gate.sh)支持四个阶段。`ut` 和 `st-pr` 使用[轻量项目](ascend/pyproject.toml)，
+`st-grpo` 和 `st-consistency` 使用[全量项目](ascend-full/pyproject.toml)。每个项目有自己的 `uv.lock`。
+脚本在 Linux aarch64 上使用 Python 3.12，先执行 `uv sync --locked`，再将剩余参数传给 pytest。
+
+在执行节点上加载驱动、CANN 和 ATB 环境。轻量项目需要仓库内的 HyperParallel wheel。
+全量项目还需要第 1 节所列的三个 wheel，并使用第 3 节的完整 Qwen3 模型与数据。
+如已为默认门禁设置 `UV_PROJECT_ENVIRONMENT`，请先取消该变量，让两个项目各自管理虚拟环境。
+
+```bash
+set -eo pipefail
+unset UV_PROJECT_ENVIRONMENT
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export OMP_NUM_THREADS=2
+mkdir -p reports
+bash .jenkins/ascend/gate.sh ut -q --junitxml=reports/ut.xml
+bash .jenkins/ascend/gate.sh st-pr -q --junitxml=reports/st-pr.xml
+
+export RL_ST_MODEL=/models/Qwen3-30B-A3B
+export RL_ST_DATA=/data/gsm8k
+export RL_ST_DEVICES=0,1,2,3,4,5,6,7
+export RL_ST_HCCL_BASE_PORT=62000
+export RL_ST_RESULT_ROOT="$PWD/output/grpo"
+source .jenkins/ascend-full/env.sh
+bash .jenkins/ascend/gate.sh st-grpo -q --junitxml=reports/st-grpo.xml
+bash .jenkins/ascend/gate.sh st-consistency -q --junitxml=reports/st-consistency.xml
+```
+
+`st-pr` 运行两进程 CPU/Gloo 的 GRPO 更新、发布和恢复测试。`st-grpo` 单独运行第 4 节的八卡原生 GRPO，
+`st-consistency` 单独运行统一执行的采样与回放一致性测试。三个 ST 报告应各有一项通过，无失败、错误或跳过。
+首次准入顺序执行四个阶段。分阶段执行时，每个 shell 都要加载节点环境并设置相应的变量。
+
+如需额外的 C++ 运行库，可先执行 `bash .jenkins/ascend-full/install-cxx.sh`，
+再将 `HYPER_RL_CXX_LIB` 指向其 `lib` 目录并加载 [env.sh](ascend-full/env.sh)。
+修改独立项目依赖后，分别用 `uv lock --project .jenkins/ascend` 或
+`uv lock --project .jenkins/ascend-full` 更新相应的锁文件。
+
+DeepSeek V4.1 Flash 的前向对照和两步训练属于独立的 `level2` 用例。
+请用 [EP 测试脚本](../scripts/run_deepseek_v41_ep.sh) 显式运行，避免计入 Qwen 的一致性门禁。
