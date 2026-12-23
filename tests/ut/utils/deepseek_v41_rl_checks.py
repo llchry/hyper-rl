@@ -16,6 +16,7 @@
 
 from pathlib import Path
 import shutil
+import sys
 from types import SimpleNamespace
 
 import pyarrow as pa
@@ -29,6 +30,7 @@ from hyper_rl.config.limits import resolve_vllm_automatic_limits
 from hyper_rl.config.resolve import build_runtime_config
 from hyper_rl.config.validate import validate_config
 from tests.st import deepseek_v41_rl as rl
+from tests.st import test_deepseek_v41_rl as launcher
 from tests.st import _deepseek_v41_rl_worker as worker
 from tests.st import _deepseek_v41_crop as crop
 from tests.ut.utils.deepseek_v41_ep_checks import _inputs
@@ -79,6 +81,32 @@ def _compact_pair(root, profile, monkeypatch):
     return target
 
 
+@pytest.mark.parametrize("name", ["single", "eight", "dual", "deep"])
+@pytest.mark.parametrize("override,expected", [(None, 3), ("2", 2), ("5", 5)])
+def test_grpo_steps(tmp_path, monkeypatch, name, override, expected):
+    """Run the pytest command through the CLI parser without launching training."""
+    monkeypatch.setenv("DS_RL_CASE", name)
+    monkeypatch.setenv("DS_RL_NODE_RANK", "0")
+    monkeypatch.setenv("DS_RL_MASTER_ADDR", "localhost")
+    monkeypatch.setenv("DS_RL_RUN_ID", "steps")
+    monkeypatch.setenv("RL_ST_RESULT_ROOT", str(tmp_path))
+    monkeypatch.delenv("DS_RL_STEPS", raising=False)
+    if override is not None:
+        monkeypatch.setenv("DS_RL_STEPS", override)
+    commands = []
+    with monkeypatch.context() as patch:
+        patch.setattr(launcher.subprocess, "run", lambda cmd, **kw: commands.append(cmd))
+        launcher._run(name)
+    command, = commands
+    if override is None:
+        assert "--steps" not in command
+    monkeypatch.setattr(sys, "argv", command[1:])
+    steps = []
+    monkeypatch.setattr(rl, "_run", lambda args, *unused: steps.append(args.steps) or {})
+    rl.main()
+    assert steps == [expected]
+
+
 @pytest.mark.parametrize("name,world,ep,edp", [
     ("single", 1, 1, 1), ("eight", 8, 4, 2), ("dual", 16, 16, 1), ("deep", 8, 8, 1),
 ])
@@ -101,11 +129,11 @@ def test_matrix_recipe(tmp_path, monkeypatch, name, world, ep, edp):
     with pytest.raises(AssertionError, match="two complete"):
         rl.make_recipe(case, 1, tmp_path, tmp_path, 18501)
     if name == "dual":
-        with pytest.raises(AssertionError, match="32 training rows"):
-            rl.make_recipe(case, 2, tmp_path, tmp_path, 18501)
+        with pytest.raises(AssertionError, match="48 training rows"):
+            rl.make_recipe(case, 3, tmp_path, tmp_path, 18501)
     answer = "ansower" if name == "eight" else "answer"
-    pq.write_table(pa.table({"question": ["q"] * 32, answer: ["a"] * 32}), tmp_path / "train.parquet")
-    config, contract = rl.make_recipe(case, 2, tmp_path, tmp_path, 18501)
+    pq.write_table(pa.table({"question": ["q"] * 48, answer: ["a"] * 48}), tmp_path / "train.parquet")
+    config, contract = rl.make_recipe(case, 3, tmp_path, tmp_path, 18501)
     matches = [rule["match"] for rule in config["train"]["plan_overrides"]]
     assert ("model.layers.*.engram" in matches) == (world == 1)
     assert "*.mlp.forward" in matches and "model.layers.*.self_attn" in matches
@@ -116,9 +144,9 @@ def test_matrix_recipe(tmp_path, monkeypatch, name, world, ep, edp):
         assert (contract["layers"], contract["experts"]) == crop.PROFILES[profile]
         assert 0 < contract["weight_bytes"] <= crop.MAX_BYTES
     assert runtime.fsdp_config.edp_shard_size == edp
-    assert config["data"]["max_train_samples"] == 2 * world
+    assert config["data"]["max_train_samples"] == 3 * world
     assert config["data"]["answer_column"] == contract["answer_column"] == answer
-    assert config["train"]["max_steps"] == contract["steps"] == 2
+    assert config["train"]["max_steps"] == contract["steps"] == 3
     assert config["rollout"]["vllm"]["data_parallel_size"] == case.local
     assert config["rollout"]["vllm"]["colocated_nodes"] == case.nodes
     assert config["train"]["accelerator"]["dp_shard"] == world
@@ -272,13 +300,13 @@ def _record(step, rank):
 @pytest.mark.parametrize("fault", ["none", "same_host", "stale", "missing_update", "backward", "second_node"])
 def test_dual_evidence(tmp_path: Path, fault: str):
     """Require two distinct hosts, routing every step, publication and normal exit."""
-    contract = {"topology": rl.asdict(rl.CASES["dual"]), "steps": 2, "layers": 2, "experts": 16}
+    contract = {"topology": rl.asdict(rl.CASES["dual"]), "steps": 3, "layers": 2, "experts": 16}
     for rank in range(8, 16):
         rl.save_json(tmp_path / f"rank-{rank}.json",
-                     {"rank": rank, "finished": fault != "second_node" or rank != 15, "steps": 2})
-    for step in (1, 2):
+                     {"rank": rank, "finished": fault != "second_node" or rank != 15, "steps": 3})
+    for step in (1, 2, 3):
         ranks = [_record(step, rank) for rank in range(16)]
-        if step == 2:
+        if step == 3:
             if fault == "same_host":
                 for item in ranks:
                     item["host"] = "node0"
@@ -293,7 +321,7 @@ def test_dual_evidence(tmp_path: Path, fault: str):
     if fault == "none":
         result = rl.verify(tmp_path, contract, 1)
         assert result["cross_node_ep"] and result["experts_per_rank"] == 1
-        assert result["nonzero_gradient"] and result["steps"] == result["policy_version"] == 2
+        assert result["nonzero_gradient"] and result["steps"] == result["policy_version"] == 3
     else:
         with pytest.raises(AssertionError, match="hosts|version|backward|completion"):
             rl.verify(tmp_path, contract, 1)

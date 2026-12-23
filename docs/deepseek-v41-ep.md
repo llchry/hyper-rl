@@ -1,6 +1,6 @@
-# DeepSeek V4.1 在昇腾上跑两步 GRPO 并验证训练 EP
+# DeepSeek V4.1 在昇腾上跑三步 GRPO 并验证训练 EP
 
-建议按表中顺序运行，前一个任务退出并释放设备后再启动下一个。四个 GRPO 场景各自从初始权重开始，默认跑两步。TC04 单独做数值对照。双机的两个命令共同启动一次训练。
+建议按表中顺序运行，前一个任务退出并释放设备后再启动下一个。四个 GRPO 场景各自从初始权重开始，默认跑三步。命令行可用 `--steps 2` 显式跑两步，pytest 入口可用 `DS_RL_STEPS` 覆盖步数。历史任务的 `--summary` 按原始步数复核。TC04 单独做数值对照。双机的两个命令共同启动一次训练。
 
 | 场景 | 权重 | 训练配置 | 本机 vLLM | 核心验收 |
 | --- | --- | --- | --- | --- |
@@ -10,7 +10,7 @@
 | TC04 `parity` 单机八卡 | Flash 3L16E | DP8、EP1 对 EP8 | 无采样 | 固定输入下的 logits、NLL 和梯度，EP8 每卡每层 2 个专家 |
 | TC05 `deep` 单机八卡，可选 | Flash 4L8E | DP8、EP8 | DP8 | 每卡每层 1 个路由专家，连续四层路由和反向传播 |
 
-GRPO 场景训练和推理均用 TP1。EP 复用训练设备。每个 rank 每步取一个问题，每题采样两条回复，使用 GSM8K 真实奖励、参考模型、GRPO 反向传播和优化器。每步用 `full_gather` 发布策略并回读 vLLM 版本。这里验证训练 EP，vLLM 侧 `enable_expert_parallel=false`。默认关闭评估及最终 checkpoint，保留日志、配置和指标。两步只能验收短流程，不能证明收敛或原始全层模型可运行。
+GRPO 场景训练和推理均用 TP1。EP 复用训练设备。每个 rank 每步取一个问题，每题采样两条回复，使用 GSM8K 真实奖励、参考模型、GRPO 反向传播和优化器。每步用 `full_gather` 发布策略并回读 vLLM 版本。这里验证训练 EP，vLLM 侧 `enable_expert_parallel=false`。默认关闭评估及最终 checkpoint，保留日志、配置和指标。三步只能验收短流程，不能证明收敛或原始全层模型可运行。
 
 ## 1. 每台机器准备一次
 
@@ -42,7 +42,7 @@ print(data.schema_arrow.names, data.metadata.num_rows)
 PY
 ~~~
 
-使用原始 `train.parquet`，保留 `question`、`answer`。若只有历史拼写 `ansower`，脚本自动选择该答案列并记录到 `recipe.yaml`。无需转换成 `prompt`。两步至少需要 2、16、32 行，更多步数按训练总卡数乘步数准备，留足可用且不过长的样本。关闭评估时无需测试集。
+使用原始 `train.parquet`，保留 `question`、`answer`。若只有历史拼写 `ansower`，脚本自动选择该答案列并记录到 `recipe.yaml`。无需转换成 `prompt`。默认三步时，单卡、八卡和十六卡分别至少需要 3、24、48 行，更多步数按训练总卡数乘步数准备，留足可用且不过长的样本。关闭评估时无需测试集。
 
 ## 2. 单卡 Tiny 基线
 
@@ -53,7 +53,7 @@ export TINY_HF=/models/DeepSeek-V41-tiny-4L-4E-hf
 export TINY_VLLM=/models/DeepSeek-V41-tiny-4L-4E-vllm
 export RL_ST_DEVICES=0
 bash scripts/run_deepseek_v41_rl.sh single --run-id tiny01 --check
-bash scripts/run_deepseek_v41_rl.sh single --run-id tiny01 --steps 2
+bash scripts/run_deepseek_v41_rl.sh single --run-id tiny01
 bash scripts/run_deepseek_v41_rl.sh single --run-id tiny01 --summary
 ~~~
 
@@ -71,7 +71,7 @@ bash scripts/run_deepseek_v41_ep.sh prepare --source "$SOURCE" --profile 3l16e
 cat "$DS_EP_CROP/crop.json"
 ls "$DS_EP_CROP"/{actor,vllm,crop.json}
 bash scripts/run_deepseek_v41_rl.sh eight --run-id flash08-3l --check
-bash scripts/run_deepseek_v41_rl.sh eight --run-id flash08-3l --steps 2
+bash scripts/run_deepseek_v41_rl.sh eight --run-id flash08-3l
 bash scripts/run_deepseek_v41_rl.sh eight --run-id flash08-3l --summary
 ~~~
 
@@ -86,11 +86,11 @@ bash scripts/run_deepseek_v41_rl.sh eight --run-id flash08-3l --summary
 ~~~bash
 bash scripts/run_deepseek_v41_ep.sh repair-rollout
 bash scripts/run_deepseek_v41_rl.sh eight --run-id tc02_v6 --check
-bash scripts/run_deepseek_v41_rl.sh eight --run-id tc02_v6 --steps 2
+bash scripts/run_deepseek_v41_rl.sh eight --run-id tc02_v6
 bash scripts/run_deepseek_v41_rl.sh eight --run-id tc02_v6 --summary
 ~~~
 
-`repair-rollout` 只更新 `vllm/config.json`，保留 actor 配置和全部权重。纯文本裁剪没有视觉路由偏置，因此将 `vision_config.num_hidden_layers` 设为 0，避免推理端创建训练端无法发布的 `gate.bias_vl`。保留 `text_config.num_hidden_layers` 和文本路由偏置。确认两步都完成权重发布，再查看汇总。
+`repair-rollout` 只更新 `vllm/config.json`，保留 actor 配置和全部权重。纯文本裁剪没有视觉路由偏置，因此将 `vision_config.num_hidden_layers` 设为 0，避免推理端创建训练端无法发布的 `gate.bias_vl`。保留 `text_config.num_hidden_layers` 和文本路由偏置。确认三步都完成权重发布，再查看汇总。
 
 命令还会将旧的 `candidate_source_layer_id=-1`、`candidate_topk_blocks=0` 恢复为原始 Flash 的值。Ascend 按索引层编号是否大于候选来源层编号决定是否过滤，保留原始边界可以让前几层继续使用无候选过滤模式。该模式仍要求块数在 64 到 2048 之间且为 64 的倍数。
 
@@ -113,7 +113,7 @@ npu-smi info
 节点 0 执行以下命令。预检完成后启动训练，等待另一个节点加入。
 
 ~~~bash
-args=(dual --node-rank 0 --master-addr "$MASTER_IP" --master-port 29591 --run-id "$JOB" --steps 2)
+args=(dual --node-rank 0 --master-addr "$MASTER_IP" --master-port 29591 --run-id "$JOB")
 bash scripts/run_deepseek_v41_rl.sh "${args[@]}" --check
 bash scripts/run_deepseek_v41_rl.sh "${args[@]}"
 ~~~
@@ -121,7 +121,7 @@ bash scripts/run_deepseek_v41_rl.sh "${args[@]}"
 节点 1 在另一终端用相同的任务 ID 和地址启动。两台机器的训练命令需要同时运行。
 
 ~~~bash
-args=(dual --node-rank 1 --master-addr "$MASTER_IP" --master-port 29591 --run-id "$JOB" --steps 2)
+args=(dual --node-rank 1 --master-addr "$MASTER_IP" --master-port 29591 --run-id "$JOB")
 bash scripts/run_deepseek_v41_rl.sh "${args[@]}" --check
 bash scripts/run_deepseek_v41_rl.sh "${args[@]}"
 ~~~
@@ -142,7 +142,7 @@ cat "$RL_ST_RESULT_ROOT/dual/$JOB/summary.json"
 | --- | --- |
 | `contract.json`、`recipe.yaml`、`command.json` | 输入摘要、实际列名、并行度、训练和启动参数。命令中临时路径会被回收，重跑使用入口脚本 |
 | `npu-smi.log`、`phase-1.log`、`torchrun/**/{stdout,stderr}.log` | 启动前设备快照、启动器日志、各 rank 输出和本地 vLLM 日志 |
-| `rank-*-step-*.json`、`step-1.json`、`step-2.json` | 本地及全局 rank 的主机名、EP 组、每层专家数、路由行数、反传次数、采样与发布版本 |
+| `rank-*-step-*.json`、`step-1.json`、`step-2.json`、`step-3.json` | 本地及全局 rank 的主机名、EP 组、每层专家数、路由行数、反传次数、采样与发布版本 |
 | `rank-*.json`、`training.json` | 各 rank 正常结束标记和全局 rank 0 的逐步指标 |
 | `result.json`、`failure.log` | 节点退出状态、提交号、软件版本、起止时间，以及异常时的堆栈 |
 | `summary.json` | 在任务目录运行 `--summary` 验收通过后生成。双机必须两个节点均通过且全局报告一致 |
@@ -157,7 +157,7 @@ cat "$D/run-node0/training.json"
 tar -C "$RL_ST_RESULT_ROOT/dual" -czf "$RL_ST_RESULT_ROOT/$JOB.tar.gz" "$JOB"
 ~~~
 
-- 每步都需有生成 token、有效训练 token、优化器更新、正学习率、有限指标和有效的采样概率差异统计。权重桶数、确认数、释放数应一致。两步 `sampled_version → served_version` 应依次为 `0 → 1`、`1 → 2`。
+- 每步都需有生成 token、有效训练 token、优化器更新、正学习率、有限指标和有效的采样概率差异统计。权重桶数、确认数、释放数应一致。三步 `sampled_version → served_version` 应依次为 `0 → 1`、`1 → 2`、`2 → 3`。
 - EP4、EP8 和 EP16 逐步验收每组每层的路由与专家反传。双机还要看到 `cross_node_ep=true`、两台主机和每卡每层 1 个本地路由专家。EP1 的 `training_ep=false` 是预期结果。
 - `PASS` 表示训练闭环通过。另看 `train/gradient_norm`、`reward/mean`、`reward/std` 和 `reward/zero_std_groups`。同题两条回复同分可能导致优势全零。若需要把至少一步正梯度作为硬条件，给训练命令和汇总命令加 `--strict-grad`。双机两端要一致。梯度全零时可多跑几步检查奖励分布。
 - 失败时先看 `failure.log` 和最先报错的 rank 的 `stderr.log`。双机卡在启动阶段时检查节点 0 地址、两个节点的 rank、网卡、端口和 HCCL。显存不足时检查是否保留了多余层、旧进程及 vLLM 副本。强制中断后可能仍显示 `RUNNING`，不能计为通过。
@@ -182,7 +182,7 @@ PY
 
 逐层观察专家实际调用时 `gate_up_proj`、`down_proj` 本地张量的首维，并核对路由、专家输出的反向钩子。测试进程观测 HyperParallel 的 `Uneven` 和 `Padded` 两种 eager All-to-All 实现。前向、反向各在对应函数成功返回后计数，排除整数元数据和填充行。激活重算归入前向。每组逐对核对发送与接收行数，每步两个方向都必须发生非本卡传输，双机还要求跨主机传输。行数不能用来估算网络带宽。
 
-若验收报 `No forward EP exchange`，保留旧结果，更新脚本后用新的 `--run-id` 重新跑两步。单独执行 `--summary` 无法补采数据。检查 `DS_EP_PROBE`、`DS_EP_INIT` 和 `DS_RL_STEP`，以及每步的 `ep_backend`、`traffic.forward.paths` 和 `traffic.backward.paths`。路径记录进程组后端和实际命中的实现。若仍无记录，需结合 `result.json` 中的版本及实际通信实现排查，不能判为通过。
+若验收报 `No forward EP exchange`，保留旧结果，更新脚本后用新的 `--run-id` 重新跑三步。单独执行 `--summary` 无法补采数据。检查 `DS_EP_PROBE`、`DS_EP_INIT` 和 `DS_RL_STEP`，以及每步的 `ep_backend`、`traffic.forward.paths` 和 `traffic.backward.paths`。路径记录进程组后端和实际命中的实现。若仍无记录，需结合 `result.json` 中的版本及实际通信实现排查，不能判为通过。
 
 ## 7. 同一份 Flash 做 EP1 与 EP8 数值对照
 
@@ -295,7 +295,7 @@ tar -C "$D" -czf tc04-extra.tar.gz summary.json f/parity.json g/parity.json h/pa
   export DS_EP_CROP=/models/crops/flash-4l8e
   bash scripts/run_deepseek_v41_ep.sh prepare --source "$SOURCE" --profile 4l8e
   bash scripts/run_deepseek_v41_rl.sh deep --run-id deep08 --check
-  bash scripts/run_deepseek_v41_rl.sh deep --run-id deep08 --steps 2
+  bash scripts/run_deepseek_v41_rl.sh deep --run-id deep08
   bash scripts/run_deepseek_v41_rl.sh deep --run-id deep08 --summary
 )
 ~~~

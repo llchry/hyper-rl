@@ -29,7 +29,9 @@ def _run(case: str) -> None:
     if os.getenv("DS_RL_CASE") != case:
         pytest.skip(f"Set DS_RL_CASE={case} and supply the model and data paths")
     script = Path(REPO_ROOT) / "scripts" / "run_deepseek_v41_rl.sh"
-    cmd = ["bash", str(script), case, "--steps", os.getenv("DS_RL_STEPS", "2")]
+    cmd = ["bash", str(script), case]
+    if "DS_RL_STEPS" in os.environ:
+        cmd.extend(["--steps", os.environ["DS_RL_STEPS"]])
     if case == "dual":
         cmd.extend(["--node-rank", os.environ["DS_RL_NODE_RANK"], "--master-addr", os.environ["DS_RL_MASTER_ADDR"],
                     "--run-id", os.environ["DS_RL_RUN_ID"]])

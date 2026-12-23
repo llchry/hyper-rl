@@ -266,7 +266,7 @@ def main() -> None:
     """Keep logs and a terminal result even when validation or a worker fails."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=CASES)
-    parser.add_argument("--steps", type=int, default=2)
+    parser.add_argument("--steps", type=int, default=3, help="GRPO steps (minimum 2, default %(default)s)")
     parser.add_argument("--node-rank", type=int, default=0)
     parser.add_argument("--master-addr", default="127.0.0.1")
     parser.add_argument("--master-port", type=int, default=29591)
