@@ -33,7 +33,7 @@ from urllib import request as urllib_request
 import torch
 import torch.distributed as dist
 
-from hyper_rl.config.deepseek_v41 import engram_config
+from hyper_rl.config.deepseek_v41 import checkpoint_text, engram_config
 from hyper_rl.data.contracts import RouterTrace, resize_router_trace
 from hyper_rl.unified_execution.batch_invariant import verify_batch_invariant
 from hyper_rl.utils.cpu_threads import configure_inference_cpu_threads
@@ -773,6 +773,7 @@ class VLLMGenerationEngine:
             self._ensure_client,
             publisher,
             sleep_level=self._config.get("sleep_level", 1),
+            node_control=publisher.node_control if self._config.get("colocated_nodes", 1) > 1 else None,
         )
 
     @property
@@ -975,7 +976,8 @@ class VLLMGenerationEngine:
         if self._rollout_model.family in ("deepseek_v41", "deepseek_v4"):
             # Text-only RL: skip the vision tower and multimodal warmup.
             command.append("--language-model-only")
-        if self._rollout_model.family == "deepseek_v41":
+        # vLLM rejects EngramConfig even with offload disabled when no n-gram layers exist.
+        if self._rollout_model.family == "deepseek_v41" and checkpoint_text(self._rollout_dir).get("engram_layer_ids"):
             command.extend(("--engram-config", json.dumps(engram_config(self._config))))
         for key, default in (
             ("trust_remote_code", True),
@@ -1283,7 +1285,10 @@ class VLLMGenerationEngine:
         per_engine_capacity = (
             max_num_seqs * _VLLM_CHILD_CAPACITY_OVERSUBSCRIPTION
         )
-        if self._trainer_request_size is not None:
+        if self._config.get("colocated_nodes", 1) > 1:
+            trainer_world_size = int(os.environ["LOCAL_WORLD_SIZE"])
+            trainer_rank = int(os.environ["LOCAL_RANK"])
+        elif self._trainer_request_size is not None:
             trainer_world_size = self._trainer_request_size
             trainer_rank = self._trainer_request_rank
         else:
@@ -1631,6 +1636,7 @@ def build_vllm_engine(
                             * int(vllm_config.get("context_parallel_size", 1))),
         bucket_size_bytes=normalized_weight_sync.bucket_size_bytes,
         strategy=normalized_weight_sync.strategy,
+        colocated_nodes=vllm_config.get("colocated_nodes", 1),
     )
     return VLLMGenerationEngine(
         model,

@@ -47,6 +47,26 @@ def _model() -> ModelRegistration:
     )
 
 
+@pytest.mark.parametrize("layers,experts,ids,dp", [
+    (2, 16, [], 8), (4, 8, [], 8), (4, 4, [1], 1), (40, 384, [1, 14], 8),
+])
+def test_v41_engram_server_command(tmp_path, layers, experts, ids, dp):
+    """Only a native rollout checkpoint containing Engram layers accepts EngramConfig."""
+    text = {"num_hidden_layers": layers, "n_routed_experts": experts,
+            "num_experts_per_tok": min(6, experts), "engram_layer_ids": ids}
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": text}), encoding="utf-8")
+    model = ModelRegistration("v41", "deepseek_v41", "/actor", "/tokenizer", "DeepseekV41ForCausalLM",
+                              "deepseek_v4", "deepseek_v4", False)
+    config = {"model_path": str(tmp_path), "data_parallel_size": dp, "deployment": "colocated"}
+    engine = VLLMGenerationEngine(model, {"vllm": config})
+    command = engine._server_command("127.0.0.1", 18501)
+    assert "--language-model-only" in command
+    assert command.count("--engram-config") == int(bool(ids))
+    if ids:
+        options = json.loads(command[command.index("--engram-config") + 1])
+        assert options == {"cpu_offload": True, "dp_shared_memory": dp > 1}
+
+
 def _settings(collect_log_probs: bool = True) -> GenerationSettings:
     """Return deterministic completion settings."""
     return GenerationSettings(

@@ -37,7 +37,7 @@ from hyper_rl.weight_sync.packed_weight import (
     build_packed_weight_buckets,
     materialize_packed_weight_bucket,
 )
-from hyper_rl.weight_sync.sync import PolicySnapshot, coordinator_call, synchronized_call
+from hyper_rl.weight_sync.sync import NodeRolloutControl, PolicySnapshot, coordinator_call, synchronized_call
 from hyper_rl.weight_sync.vllm_client import (
     VLLMWeightSyncClientMixin,
     committed_policy_version,
@@ -125,6 +125,7 @@ class WeightPublisher:
         self._parameter_names: frozenset[str] = frozenset()
         self._context: Optional[Union[IPCContext, str]] = None
         self.transport = transport
+        self.node_control = transport.node_control if isinstance(transport, IPCWeightTransport) else None
         self.configured_strategy = "full_gather"
         self.last_strategy: Optional[str] = None
         self.last_streaming_stats: Optional[dict[str, Any]] = None
@@ -143,8 +144,9 @@ class WeightPublisher:
                 "weight-sync layout preparation",
                 lambda: self.prepare(client, state, self.transport),
             )
-            coordinator_call("weight-sync pause", client.pause)
-            coordinator_call("weight-sync start", client.start_weight_update)
+            control = self.node_control.call if self.node_control is not None else coordinator_call
+            control("weight-sync pause", client.pause)
+            control("weight-sync start", client.start_weight_update)
 
             def execute_transfer() -> Optional[dict[str, Any]]:
                 """Execute the prepared publication strategy on every rank."""
@@ -154,8 +156,8 @@ class WeightPublisher:
                 "weight-sync data transfer",
                 execute_transfer,
             )
-            coordinator_call("weight-sync finish", client.finish_weight_update)
-            committed_version = coordinator_call(
+            control("weight-sync finish", client.finish_weight_update)
+            committed_version = control(
                 "weight-sync committed version",
                 lambda: committed_policy_version(client),
             )
@@ -303,7 +305,7 @@ class WeightPublisher:
 def build_weight_publisher(
     deployment: str, model: VLLMModelRegistration, *, tensor_parallel_size: int = 1,
     data_parallel_size: int = 1, bucket_size_bytes: int = 128 * 2**20,
-    strategy: str = "full_gather",
+    strategy: str = "full_gather", colocated_nodes: int = 1,
 ) -> WeightPublisher:
     """Compose one data strategy with the deployment transport."""
     validate_weight_sync_support(
@@ -313,6 +315,12 @@ def build_weight_publisher(
     if data_parallel_size <= 0 or bucket_size_bytes <= 0:
         raise ValueError("Weight-sync DP size and bucket bytes must be positive")
     source = WeightSource(model, bucket_size_bytes)
+    if colocated_nodes != 1:
+        if deployment != "colocated" or model.family != "deepseek_v41" or colocated_nodes != 2:
+            raise ValueError("Two local rollout servers require colocated DeepSeek V4.1")
+        transport = IPCWeightTransport(data_parallel_size=data_parallel_size, tensor_parallel_size=tensor_parallel_size,
+                                       node_control=NodeRolloutControl(colocated_nodes))
+        return WeightPublisher(source, transport)
     transport_type = IPCWeightTransport if deployment == "colocated" else HCCLWeightTransport
     transport = transport_type(data_parallel_size=data_parallel_size, tensor_parallel_size=tensor_parallel_size)
     return WeightPublisher(source, transport)
