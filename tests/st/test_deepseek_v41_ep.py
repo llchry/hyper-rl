@@ -107,8 +107,9 @@ def test_deepseek_v41_ep_grpo(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_deepseek_v41_ep_parity(monkeypatch: pytest.MonkeyPatch) -> None:
     """Run independent reference/candidate workers with identical prompts and no updates."""
     selected = os.getenv("DS_PARITY_CASE", "a")
-    require(selected in (*PARITY_PAIRS, "b", "all"), "Invalid TC04 variant")
-    cases = {"all": tuple(PARITY_PAIRS), "b": ("b1", "b8")}.get(selected, (selected,))
+    require(selected in (*PARITY_PAIRS, "b", "all", "extra"), "Invalid TC04 variant")
+    cases = {"all": ("a", "b1", "b8", "c", "d", "e"), "extra": ("f", "g", "h", "i"),
+             "b": ("b1", "b8")}.get(selected, (selected,))
     root, data, _, actor, output = _setup(monkeypatch, rollout=False)
     summary = {}
     for case in cases:
@@ -120,6 +121,8 @@ def test_deepseek_v41_ep_parity(monkeypatch: pytest.MonkeyPatch) -> None:
         summary[case] = {key: result[key] for key in fields}
         summary[case].update(max_logprob=result["forward"]["max_abs"], over_atol=result["forward"]["over_atol"],
                              failed_gradients=len(result["failed_gradients"]))
+        if case == "i":
+            summary[case]["transport_passed"] = result["transport_passed"]
         save_json(output / "summary.json", summary)
         print(f"DS_PARITY {case} {summary[case]} {directory / 'parity.json'}", flush=True)
     failed = [case for case in cases if not summary[case]["passed"]]

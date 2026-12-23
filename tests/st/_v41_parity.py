@@ -15,6 +15,7 @@
 """Deterministic teacher-forced EP parity without rollout, reward noise or optimizer steps."""
 
 from contextlib import ExitStack
+from copy import deepcopy
 import hashlib
 from pathlib import Path
 
@@ -26,6 +27,7 @@ from hyper_rl.trainer.distributed import run_synchronized
 from .deepseek_v41_ep import parity_pair, require, save_json
 from ._v41_diagnostics import install_diagnostic
 from .st_evidence import read_json
+from ._v41_probes import finish_trace, trace_experts, transport
 
 
 def _compare_tensor(tensor, path, reference):
@@ -189,8 +191,11 @@ def parity(trainer, report, folder, case="a"):
         with ExitStack() as stack:
             stack.enter_context(model.register_forward_hook(capture))
             traces = _trace_moe(model, stack)
+            records = trace_experts(stack, model, report["ep"]) if case == "g" else {}
             values = actor.sequence_log_probs(ids.to(trainer.device), mask.to(trainer.device))[0].float()
         report["forward_diagnostic_calls"] = report["diagnostic_calls"]
+        report["forward_aligned"] = report.get("aligned_calls", 0)
+        report["forward_replays"] = report.get("replays", 0)
         loss = -values.mean()
         _backward_with_route_counts(loss, report)
     require(len(captured) == 1 and captured[0].shape[:2] == ids.shape, "Missing dense vocabulary logits")
@@ -201,9 +206,29 @@ def parity(trainer, report, folder, case="a"):
     )
     captured.clear()
     report["moe"] = run_synchronized(
-        "MoE comparison", lambda: _moe_deltas(traces, folder, report["rank"], reference, reference_dir, case == "c")
+        "MoE comparison", lambda: _moe_deltas(
+            traces, folder, report["rank"], reference, reference_dir, case in ("c", "f"))
     )
+    routes = {}
+    if case in ("g", "i"):
+        for name, layer in traces.items():
+            routes[name] = layer["ids"].cpu()
+            if case == "g":
+                records[name].update(ids=routes[name], weights=layer["weights"].cpu(),
+                                     merged=layer["outputs"].cpu())
     traces.clear()
     report.update(input_sha256=digest, tokens=ids.shape[1], log_probs=values.detach().cpu().tolist(),
                   nll=float(loss.detach()), steps=1)
     _gradients(model, folder, reference, reference_dir)
+    if case in ("g", "i"):
+        # Auxiliary transfers must never satisfy a missing model traffic check.
+        traffic = deepcopy(report.get("traffic"))
+        group = None if reference else trainer.parallel_dims.fsdp_moe_mesh.get_group("ep")
+        if case == "g":
+            report["expert_trace"] = finish_trace(records, folder.parent / reference_dir,
+                                                  report["rank"], group, trainer.device)
+        elif group is not None:
+            report["transport"] = {name: transport(ids.to(trainer.device), group, report["ep_rank"])
+                                   for name, ids in routes.items()}
+        if traffic is not None:
+            report["traffic"] = traffic

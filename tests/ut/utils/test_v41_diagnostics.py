@@ -21,6 +21,7 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 from tests.st import _v41_diagnostics as diag
+from tests.st import _v41_probes as probes
 from tests.st import deepseek_v41_ep as ep
 from tests.st import test_deepseek_v41_ep as runner
 from tests.ut.utils.deepseek_v41_rl_checks import _record
@@ -177,30 +178,118 @@ def test_pair_reports(tmp_path, case):
                        input_sha256=str(rank), tokens=2, log_probs=[-1.0], logit_shape=[1, 2, 10],
                        logits={"relative_l2": 0.0}, nll=1., parity_case=case, forward_diagnostic_calls=3,
                        moe={str(i): {"changed_tokens": 0} for i in range(3)})
+            row.update(forward_replays=3, forward_aligned=3,
+                       expert_trace={str(i): dict(matched=12, experts={"1": {}}) for i in range(3)},
+                       transport={str(i): dict(exact=True, slots=12) for i in range(3)})
             row["layers"]["third"] = dict(row["layers"]["mlp"])
             for stats in row["layers"].values():
                 stats.update(rows=12, experts=2, local_weights={"gate_up_proj": [2, 4, 2], "down_proj": [2, 2, 2]})
             ep.save_json(folder / f"rank{rank}.json", row)
     result = ep.check_parity(tmp_path, actor, case)
     assert result["passed"] and result["degrees"] == list(ep.PARITY_PAIRS[case])
-    if case == "c":
+    if case == "i":
+        row["transport"]["0"]["exact"] = False
+        ep.save_json(folder / "rank7.json", row)
+        result = ep.check_parity(tmp_path, actor, case, enforce=False)
+        assert not result["passed"] and not result["transport_passed"]
+    if case in ("c", "f"):
         row["moe"]["0"]["changed_tokens"] = 1
         ep.save_json(folder / "rank7.json", row)
         with pytest.raises(AssertionError, match="did not replay"):
             ep.check_parity(tmp_path, actor, case)
 
 
-def test_suite_continues_after_drift(tmp_path, monkeypatch):
+@pytest.mark.parametrize("suite", ["all", "extra"])
+def test_suite_continues_after_drift(tmp_path, monkeypatch, suite):
     """A failing formal comparison cannot be masked by passing diagnostic runs."""
     launches = []
-    monkeypatch.setenv("DS_PARITY_CASE", "all")
+    monkeypatch.setenv("DS_PARITY_CASE", suite)
     monkeypatch.setattr(runner, "_setup", lambda *a, **kw: (None, None, 8, {}, tmp_path))
     monkeypatch.setattr(runner, "_launch", lambda root, data, folder, degree, **kw: launches.append((folder, degree)))
     monkeypatch.setattr(runner, "check_parity", lambda path, actor, case, enforce: dict(
-        passed=case != "a", diagnostic=case != "a", max_nll_delta=0, max_logit_relative_l2=0,
+        passed=case not in ("a", "f"), transport_passed=True, diagnostic=case != "a", max_nll_delta=0, max_logit_relative_l2=0,
         forward=dict(max_abs=0, over_atol=0), failed_gradients=[]))
     with pytest.raises(AssertionError, match="parity failed"):
         runner.test_deepseek_v41_ep_parity(monkeypatch)
+    if suite == "extra":
+        assert [degree for _, degree in launches] == [1, 8] * 4
+        summary = ep.read_json(tmp_path / "summary.json")
+        assert list(summary) == list("fghi") and summary["i"]["transport_passed"]
+        return
     assert len(launches) == len({path for path, _ in launches}) == 12
     assert [degree for _, degree in launches] == [1, 8, 1, 1, 8, 8, 1, 8, 1, 8, 1, 8]
     assert len(ep.read_json(tmp_path / "summary.json")) == 6
+
+
+def test_combined_replay_and_combine(tmp_path, monkeypatch):
+    """F must execute both controls on the same tokens."""
+    model = _model()
+    report = dict(rank=0, ep=8, parity_case="f", diagnostic_calls=0)
+    adapter = SimpleNamespace(ep_routed_forward=None)
+    monkeypatch.setattr(diag, "import_module", lambda name: adapter)
+    monkeypatch.setattr(diag, "_distributed_fp32", lambda m, x, router, group: router(m, x))
+    for i in range(3):
+        ep.save_json(tmp_path / f"moe-0-layers.{i}.mlp-replay.json", [[0, 1, 2, 3, 4, 5]])
+    with ExitStack() as stack:
+        diag.install_diagnostic(stack, model, report, tmp_path, 1, torch.device("cpu"))
+        for layer in model.layers:
+            ids = adapter.ep_routed_forward(layer.mlp, torch.arange(16.).view(1, 16),
+                                            router_fn=lambda m, x: m.gate(x)[2], ep_group=None)
+            assert ids.tolist() == [[0, 1, 2, 3, 4, 5]]
+    assert report["replays"] == report["diagnostic_calls"] == 3
+
+
+def test_transport_markers(monkeypatch):
+    """A wrong return permutation must be visible in values and in the nonuniform inverse gradient."""
+    hp = probes.hp
+    monkeypatch.setattr(hp, "ep_exchange_counts", lambda counts, group: counts)
+    monkeypatch.setattr(hp, "ep_all_to_all", lambda x, *args: x)
+    ids = torch.tensor([[1, 0], [0, 1], [1, 0]])
+    group = SimpleNamespace(size=lambda: 1)
+    assert probes.transport(ids, group, 0)["exact"]
+    run = hp._run_ep_local_experts
+    monkeypatch.setattr(hp, "_run_ep_local_experts", lambda *args: run(*args).flip(0))
+    result = probes.transport(ids, group, 0)
+    assert not result["exact"] and not result["checks"]["gradient"] and not result["checks"]["returned"]
+
+
+def test_slot_trace_and_aligned_gradients(tmp_path):
+    """Compare actual HF and HP eager calls, including restoration of slot order."""
+    from copy import deepcopy
+    from transformers import DeepseekV4Config
+    from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Experts
+
+    cfg = DeepseekV4Config()
+    cfg.num_local_experts, cfg.hidden_size, cfg.intermediate_size = 2, 8, 4
+    cfg.swiglu_limit, cfg._experts_implementation = 10., "eager"
+    module = DeepseekV4Experts(cfg)
+    for p in module.parameters():
+        torch.nn.init.uniform_(p, -.1, .1)
+    local = deepcopy(module)
+    diag.hp_experts.bind_local_expert_forward(SimpleNamespace(experts=local), 1, apply_gate=local._apply_gate)
+    ids = torch.tensor([[1, 0], [0, 1], [1, 0]])
+    states = torch.randn(3, 8, requires_grad=True)
+    weights = torch.rand(3, 2, requires_grad=True)
+    row = dict(ids=ids, weights=weights.detach(), margin=torch.zeros(3))
+    reference = probes._tap(module.forward, row, 1)(states, ids, weights)
+    row.update(shared=states.detach(), merged=reference.detach())
+    probes.finish_trace({"x": row}, tmp_path, 0, None, "cpu")
+    aligned = diag._aligned(local, 1, dict(diagnostic_calls=0))(states, ids, weights)
+    right = {}
+    slots = probes._tap(diag._aligned(local, 8, {}), right, 8)(states.repeat_interleave(2, 0), ids.flatten())
+    actual = diag._combine(slots.reshape(3, 2, 8), ids, weights)
+    torch.testing.assert_close(aligned, reference)
+    torch.testing.assert_close(actual, aligned)
+    torch.testing.assert_close(torch.autograd.grad(actual.sum(), (states, weights, *local.parameters())),
+                               torch.autograd.grad(reference.sum(), (states, weights, *module.parameters())))
+    candidate = dict(row, **right["projections"])
+    candidate["weighted"] = candidate["down"] * weights.detach().flatten()[:, None]
+    stats = probes.compare_slots(row, candidate)
+    assert stats["matched"] == 6 and stats["unmatched"] == 0
+    assert stats["experts"]["0"]["stages"]["input"]["max_abs"] == 0
+    candidate["gate_up"][1, 0] += 1
+    assert probes.compare_slots(row, candidate)["experts"]["0"]["first_difference"] == "gate_up"
+    candidate["ids"] = ids.clone()
+    candidate["ids"][0, 0] = 2
+    stats = probes.compare_slots(row, candidate)
+    assert stats["unmatched"] == 1 and stats["changed_margins"][0]["token"] == 0

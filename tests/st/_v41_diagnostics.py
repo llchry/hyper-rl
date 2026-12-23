@@ -35,7 +35,8 @@ def _replay(ids, report):
         scores = routing_scores(logits, gate.scoring_func)
         weights = scores.gather(1, ids)
         weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
-        report["diagnostic_calls"] += 1
+        key = "replays" if report.get("parity_case") == "f" else "diagnostic_calls"
+        report[key] = report.get(key, 0) + 1
         return logits, weights * gate.routed_scaling_factor, ids
 
     return gate_hook
@@ -96,16 +97,30 @@ def _ep_control(original, report):
     return compute
 
 
+def _aligned(experts, degree, report):
+    """Run HP eager local SwiGLU inside each original FSDP module call, retaining E aggregation."""
+    def compute(states, ids, weights=None):
+        if degree == 8:
+            report["aligned_calls"] = report.get("aligned_calls", 0) + 1
+            return hp_experts._local_swiglu_expert_forward(experts, states, ids)
+        rows = states.repeat_interleave(ids.shape[1], dim=0)
+        slots = hp_experts._local_swiglu_expert_forward(experts, rows, ids.flatten())
+        report["diagnostic_calls"] += 1
+        return _combine(slots.reshape(*ids.shape, -1), ids, weights)
+
+    return compute
+
+
 def install_diagnostic(stack: ExitStack, model: torch.nn.Module, report: dict, root: Path,
                        tokens: int, device: torch.device) -> None:
     """Keep test-only changes active through activation replay and restore on every exit."""
     case, degree = report["parity_case"], report["ep"]
-    if case in ("a", "b1", "b8") or (case in ("c", "d") and degree == 1):
+    if case in ("a", "b1", "b8", "g", "i") or (case in ("c", "d") and degree == 1):
         return
     blocks = {name: mod for name, mod in model.named_modules()
               if name.split(".")[-1] == "mlp" and hasattr(mod, "shared_experts")}
     require(len(blocks) == 3, "Expected three Flash MoE blocks")
-    if case == "c":
+    if case in ("c", "f") and degree == 8:
         for name, block in blocks.items():
             path = root / f"moe-{report['rank']}-{name}-replay.json"
             ids = torch.tensor(read_json(path))
@@ -114,11 +129,21 @@ def install_diagnostic(stack: ExitStack, model: torch.nn.Module, report: dict, r
             require(bool((ordered[:, 1:] > ordered[:, :-1]).all()) and ids.min() >= 0 and ids.max() < 16,
                     f"Invalid replay IDs in {path}")
             stack.enter_context(block.gate.register_forward_hook(_replay(ids.to(device), report)))
-    elif case == "e" and degree == 1:
+        if case == "c":
+            return
+    if case == "h":
+        for block in blocks.values():
+            experts = block.experts
+            require(experts.limit > 0, "H requires V4.1 clamped SwiGLU")
+            for attr, value in (("_ep_apply_gate", experts._apply_gate), ("_ep_use_grouped_gemm", False),
+                                ("local_expert_count", 16 // degree)):
+                stack.enter_context(patch.object(experts, attr, value, create=True))
+            stack.enter_context(patch.object(experts, "forward", _aligned(experts, degree, report)))
+    if case in ("e", "f") and degree == 1:
         for block in blocks.values():
             experts = block.experts
             stack.enter_context(patch.object(experts, "forward", _local_fp32(experts.forward, report)))
-    else:
-        require(case in ("d", "e") and degree == 8, "Invalid EP control")
+    elif degree == 8:
+        require(case in ("d", "e", "f", "h") and degree == 8, "Invalid EP control")
         adapter = import_module("hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel")
         stack.enter_context(patch.object(adapter, "ep_routed_forward", _ep_control(adapter.ep_routed_forward, report)))

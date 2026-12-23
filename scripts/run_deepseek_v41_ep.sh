@@ -95,7 +95,7 @@ check_parity(root, {"num_hidden_layers": 3, "n_routed_experts": 16, "num_experts
 print((root / "parity.json").read_text(encoding="utf-8"))
 PY
         ;;
-    parity|parity-a|parity-b|parity-b1|parity-b8|parity-c|parity-d|parity-e|parity-all)
+    parity|parity-a|parity-b|parity-b1|parity-b8|parity-c|parity-d|parity-e|parity-f|parity-g|parity-h|parity-i|parity-extra|parity-all)
         export DS_EP=8 DS_EP_PARITY=1 DS_PARITY_CASE="${1#parity-}"
         if [[ "$1" == parity ]]; then export DS_PARITY_CASE=a; fi
         target="$test_file::test_deepseek_v41_ep_parity"
@@ -107,7 +107,7 @@ PY
         echo 'Usage: bash scripts/run_deepseek_v41_ep.sh prepare --source DIR [--profile 3l16e|2l16e|4l8e]'
         echo '       bash scripts/run_deepseek_v41_ep.sh prepare --source DIR --layers N [--actor-only]'
         echo '       bash scripts/run_deepseek_v41_ep.sh parity-report RESULT_DIR'
-        echo '       bash scripts/run_deepseek_v41_ep.sh parity-{a,b,b1,b8,c,d,e,all}'
+        echo '       bash scripts/run_deepseek_v41_ep.sh parity-{a,b,b1,b8,c,d,e,f,g,h,i,extra,all}'
         echo '       bash scripts/run_deepseek_v41_ep.sh doctor|repair-rollout|repair-indexer|check|compare|parity|rl|rl-ep|both'
         exit 2
         ;;

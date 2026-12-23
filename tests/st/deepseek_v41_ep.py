@@ -298,7 +298,7 @@ def compare(reference: list[dict], candidate: list[dict], output: Path, atol: fl
     require(result["passed"], f"EP log-probability mismatch {result}")
 
 
-PARITY_PAIRS = {"a": (1, 8), "b1": (1, 1), "b8": (8, 8), "c": (1, 8), "d": (1, 8), "e": (1, 8)}
+PARITY_PAIRS = {**dict.fromkeys("acdefghi", (1, 8)), "b1": (1, 1), "b8": (8, 8)}
 
 
 def parity_pair(case: str) -> tuple:
@@ -317,11 +317,25 @@ def check_parity(output: Path, actor: dict, case: str = "a", *, enforce: bool = 
         check_traffic(reports, cross_host=False)
         if case != "a":
             require(all(len(r["moe"]) == 3 for r in reports), "Missing diagnostic MoE layers")
-            if case == "e" or (case in ("c", "d") and degree == 8):
+            if case in ("e", "f", "h") or (case in ("c", "d") and degree == 8):
                 require(all(r["forward_diagnostic_calls"] == 3 for r in reports), "Diagnostic path did not run")
-    if case == "c":
+    if case in ("c", "f"):
         require(all(m["changed_tokens"] == 0 for r in test for m in r["moe"].values()),
                 "EP8 did not replay the EP1 expert sets")
+    if case == "h":
+        require(all(r.get("forward_aligned") == 3 for r in test), "Missing HP local expert calls")
+    if case == "f":
+        require(all(r.get("forward_replays") == 3 for r in test), "Missing combined replay")
+    if case == "g":
+        for row in test:
+            stages = row.get("expert_trace", {})
+            require(len(stages) == 3 and all(t["matched"] > 0 and t["experts"] for t in stages.values()),
+                    "Missing per-expert trace")
+    if case == "i":
+        for row in test:
+            checks = row.get("transport", {})
+            require(len(checks) == 3 and all(t["slots"] == 6 * row["tokens"] for t in checks.values()),
+                    "Invalid EP transport evidence")
     gradients = read_json(output / pair[1][0] / "gradients.json")
     baseline = read_json(output / pair[0][0] / "gradients.json")
     require(gradients.keys() == baseline.keys() and gradients, "Gradient coverage mismatch")
@@ -336,12 +350,21 @@ def check_parity(output: Path, actor: dict, case: str = "a", *, enforce: bool = 
     forward = _log_prob_report(base, test, 0.05)
     save_json(output / "comparison.json", forward)
     passed = forward["passed"] and not failed and nll <= 0.01 and logits <= 0.01
+    if case == "i":
+        transport_ok = all(t["exact"] for row in test for t in row["transport"].values())
+        passed = passed and transport_ok
     ranks = [{"rank": b["rank"], "nll_delta": abs(a["nll"] - b["nll"]),
               "logit_relative_l2": b["logits"]["relative_l2"], "moe": b.get("moe")}
              for a, b in zip(base, test, strict=True)]
     result = {"case": case, "degrees": list(PARITY_PAIRS[case]), "diagnostic": case != "a",
               "passed": passed, "max_nll_delta": nll, "max_logit_relative_l2": logits,
               "gradient_tensors": len(gradients), "failed_gradients": failed, "forward": forward, "ranks": ranks}
+    if case == "i":
+        result["transport_passed"] = transport_ok
+    if case in ("g", "i"):
+        key = "expert_trace" if case == "g" else "transport"
+        for rank, candidate in zip(ranks, test, strict=True):
+            rank[key] = candidate[key]
     save_json(output / "parity.json", result)
     if enforce:
         require(passed, f"TC04-{case.upper()} parity failed: log-prob max {forward['max_abs']}, logits {logits}, "
