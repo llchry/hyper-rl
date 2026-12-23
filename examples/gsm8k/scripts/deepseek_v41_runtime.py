@@ -73,6 +73,9 @@ def _prepare_models(root: Path, hf: Path, rollout: Path, *, crop: bool) -> None:
         config = json.loads(config_path.read_text(encoding="utf-8"))
         text = config.get("text_config", config)
         for key in ("layer_ids", "num_embeddings", "num_heads", "head_dim"):
+            # A Flash prefix with no Engram layers has no per-table head counts.
+            if key == "num_heads" and metadata.get("layer_ids") == [] and key not in metadata:
+                continue
             field = "engram_n_heads" if key == "num_heads" else "engram_" + key
             expected = text.get("v41_" + field, text.get(field))
             if expected is not None and metadata.get(key) != expected:

@@ -24,7 +24,7 @@ import torch
 import torch.distributed as dist
 
 from hyper_rl.weight_sync.packed_weight import PackedWeightAck
-from hyper_rl.weight_sync.sync import coordinator_call, synchronized_call
+from hyper_rl.weight_sync.sync import NodeRolloutControl, coordinator_call, synchronized_call
 from hyper_rl.weight_sync.vllm_client import VLLMWeightSyncClientMixin, shared_endpoint
 
 
@@ -90,13 +90,15 @@ class IPCWeightTransport:
     """Own IPC handles, receiver acknowledgements, and unsafe producer buffers."""
     name = "ipc"
 
-    def __init__(self, *, data_parallel_size: int = 1, tensor_parallel_size: int = 1) -> None:
+    def __init__(self, *, data_parallel_size: int = 1, tensor_parallel_size: int = 1,
+                 node_control: Optional[NodeRolloutControl] = None) -> None:
         """Defer physical-device discovery until rollout weights are awake."""
         if data_parallel_size <= 0 or tensor_parallel_size <= 0:
             raise ValueError("IPC DP and TP sizes must be positive")
         self._data_parallel_size = int(data_parallel_size)
         self._tensor_parallel_size = int(tensor_parallel_size)
         self._context: Optional[IPCContext] = None
+        self.node_control = node_control
         self._failed_buffers: list[Any] = []
 
     @property
@@ -127,9 +129,9 @@ class IPCWeightTransport:
             npu_generate_uuid,
         )
 
-        device_id = npu_generate_uuid()
-        physical_ids = [None] * dist.get_world_size()
-        dist.all_gather_object(physical_ids, device_id)
+        device_id = (npu_generate_uuid() if self.node_control is None
+                     else synchronized_call("local device discovery", npu_generate_uuid))
+        physical_ids = self._gather_local(device_id)
         workers = resolve_physical_worker_topology(
             self._device_order(physical_ids), data_parallel_size=self._data_parallel_size,
             tensor_parallel_size=self._tensor_parallel_size,
@@ -178,9 +180,16 @@ class IPCWeightTransport:
             received.add(coordinate)
         return received
 
-    @staticmethod
+    def _gather_local(self, value: Any) -> list[Any]:
+        """Gather only across ranks sharing one server and its device namespace."""
+        if self.node_control is not None:
+            return self.node_control.gather_local(value)
+        values = [None] * dist.get_world_size()
+        dist.all_gather_object(values, value)
+        return values
+
     def _collect_handles(
-        context: IPCContext, packed: Any, expected_devices: set[Any],
+        self, context: IPCContext, packed: Any, expected_devices: set[Any],
     ) -> dict[Any, Any]:
         """Synchronize export errors before gathering the intended device handles."""
         def export() -> dict[Any, Any]:
@@ -190,12 +199,11 @@ class IPCWeightTransport:
             return {context.physical_device_id: tensor_ipc_rebuild_args(packed)}
 
         local_handles = synchronized_call("IPC handle export", export)
-        handles_by_rank = [None] * dist.get_world_size()
-        dist.all_gather_object(handles_by_rank, local_handles)
+        handles_by_rank = self._gather_local(local_handles)
         handles = {}
         for rank_handles in handles_by_rank:
             if not isinstance(rank_handles, Mapping) or handles.keys() & rank_handles.keys():
-                raise RuntimeError(f"IPC received duplicate or invalid producer handles: {handles_by_rank}")
+                raise RuntimeError("IPC received duplicate or invalid producer handles")
             handles.update(rank_handles)
         if handles.keys() != expected_devices:
             raise RuntimeError(
@@ -208,7 +216,7 @@ class IPCWeightTransport:
         payload: Mapping[str, Any], policy_version: int, target_tp_rank: int, copied_bytes: int,
         target_worker_rank: Optional[int] = None, require_all_workers: bool = False,
     ) -> None:
-        """Serialize once on the coordinator and validate receipt before release."""
+        """Serialize once per server and validate receipt before release."""
         def receive() -> None:
             """Send one IPC payload through the shared endpoint."""
             results = client.collective_rpc(
@@ -221,7 +229,10 @@ class IPCWeightTransport:
                 results, context, target_tp_rank, copied_bytes, target_worker_rank, require_all_workers,
             )
 
-        coordinator_call("IPC bucket receive", receive)
+        if self.node_control is not None:
+            self.node_control.run_on_owners("IPC bucket receive", receive)
+        else:
+            coordinator_call("IPC bucket receive", receive)
         synchronized_call(
             "IPC acknowledged producer synchronization", torch.get_device_module().current_stream().synchronize,
         )
@@ -266,7 +277,13 @@ class IPCWeightTransport:
             dist.broadcast(local_buffer, src=0)
             synchronized_call("IPC packed broadcast completion", torch.get_device_module().current_stream().synchronize)
             expected_devices = {worker.physical_device_id for worker in context.workers}
-            handles = self._collect_handles(context, local_buffer, expected_devices)
+            if self.node_control is None:
+                handles = self._collect_handles(context, local_buffer, expected_devices)
+            else:
+                handles = synchronized_call(
+                    "node-local IPC handle validation",
+                    lambda: self._collect_handles(context, local_buffer, expected_devices),
+                )
             payload = {
                 "ipc_handles": handles,
                 "metadata": list(metadata),
