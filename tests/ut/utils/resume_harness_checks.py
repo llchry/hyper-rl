@@ -216,6 +216,45 @@ def test_inactive_baseline(field):
     assert _check(deactivate).status == "INCONCLUSIVE", field
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_legacy_4l8e_view(tmp_path, monkeypatch, nested):
+    """A confirmed shared export gets a private training config and unchanged inference files."""
+    hf, vm = _exports(tmp_path, monkeypatch)
+    config = json.loads((hf / "config.json").read_text())
+    del config["v41_model_mode"]
+    config.update(n_routed_experts=8, num_experts_per_tok=6)
+    if nested:
+        config["text_config"] = dict(config)
+    original = json.dumps(config)
+    (vm / "config.json").write_text(original)
+    with pytest.raises(ValueError, match="Found .*hf"):
+        suite.resolve_4l8e_hf(vm, vm, tmp_path)
+    view = suite.resolve_4l8e_hf(vm, vm, tmp_path, allow_legacy=True)
+    assert suite.checkpoint_text(view)["v41_model_mode"] == "validation_crop", view
+    assert (vm / "config.json").read_text() == original, vm
+    assert (view / "model.safetensors").samefile(vm / "model.safetensors"), view
+    monkeypatch.setenv("RL_ST_V41_MODE", "validation_crop")
+    monkeypatch.setenv("RL_ST_ORIGINAL_4L8E_HF", str(vm))
+    report = {}
+    suite._flash_assets(view, report)
+    assert report["v41"]["declared"] is False, report
+
+
+def test_4l8e_protects_mode_and_layout(tmp_path, monkeypatch):
+    """Even explicit legacy mode must not relabel full or incompatible exports."""
+    hf, vm = _exports(tmp_path, monkeypatch)
+    with pytest.raises(ValueError, match="Expected 4L8E"):
+        suite.resolve_4l8e_hf(hf, vm, tmp_path, allow_legacy=True)
+    for path in (hf, vm):
+        config = json.loads((path / "config.json").read_text())
+        config.get("text_config", config)["n_routed_experts"] = 8
+        (path / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="Conflicting"):
+        suite.resolve_4l8e_hf(hf, vm, tmp_path, allow_legacy=True)
+    with pytest.raises(ValueError, match="Keep results outside"):
+        suite.resolve_4l8e_hf(hf, vm, hf, allow_legacy=True)
+
+
 def test_crop_is_explicit(tmp_path, monkeypatch):
     """The full-model default cannot silently run a declared validation crop."""
     hf, rollout = _exports(tmp_path, monkeypatch, "validation_crop")

@@ -99,6 +99,36 @@ df -h "$RL_ST_RESULT_ROOT"
 - **Engram** 优先使用 ENGRAM_ASSETS，其次训练目录中的 engram_assets.json。都没有时，框架会尝试从推理配置重建，裁剪模型需有 v41_engram_bucket_base 和 v41_engram_table_pad_multiple。不要挪用 4L4E 或 8L8E 资源。
 - **磁盘与通信** 输出目录应支持符号链接，位于模型目录之外。预留 5 份模型、FP32 主参数、Adam 状态和临时空间。检查 62000–62099、62599、62600–62799 与其他作业无冲突。正式测试超时按单个作业计算，并非四个作业总计 3600 秒。
 
+### 2.3 遇到 mode undeclared 时先检查模型目录
+
+若日志中的 HF 和 vLLM 都指向 vllm 子目录，先只读查看同级目录。训练端配置通常来自对应的 hf 目录。先确认两者确实属于同一份导出。
+
+```bash
+parent=$(dirname "$(realpath "$VLLM_MODEL")")
+find "$parent" -maxdepth 2 -name config.json -print
+```
+
+若有匹配的 hf 子目录，优先按以下方式指定。推理侧单独显示 undeclared 并不要求改写推理配置。
+
+```bash
+export RL_ST_MODEL="$parent/hf"
+unset RL_ST_ALLOW_LEGACY_4L8E
+bash tests/st/run_a3_4l8e_resume.sh check
+```
+
+若没有独立 HF 目录，保留已确认支持训练加载的原目录。仅当已核实是旧版 4L8E 减层训练导出且缺少模式字段时，在同一终端启用以下选项。不要用于全量权重或未经确认的推理专用格式。
+
+```bash
+export RL_ST_ALLOW_LEGACY_4L8E=1
+bash tests/st/run_a3_4l8e_resume.sh check
+```
+
+兼容选项仅由本指南的 Bash 入口处理。检查通过后，继续使用第 3 节的 preflight、reload 和 resume，避免直接调用第 5 节的原生命令。
+每次执行会在结果根目录生成独立的 legacy-4l8e-hf-* 目录，复制配置并补充 validation_crop，用符号链接引用已有权重。原始模型目录保持不变。
+报告记录 original_hf、declared=false 和 mode_source=legacy_4l8e_override。显式冲突的模式、非 4L8E 布局仍会拒绝。
+若缺少 Engram 所需的桶和对齐参数，请使用同一导出的 ENGRAM_ASSETS 文件。compat 仅控制镜像适配。
+这个选项不转换参数格式，仍需以 reload 验证真实加载和发布。恢复正常导出后执行 `unset RL_ST_ALLOW_LEGACY_4L8E`。
+
 ## 3. 使用配套脚本分步验证
 
 ### 3.1 先做静态检查和自检
@@ -116,7 +146,7 @@ bash tests/st/run_a3_4l8e_resume.sh check
 | HF 顶层 model_type | deepseek_v4 或 deepseek_v41 |
 | HF 顶层 architectures | 包含 DeepseekV41ForCausalLM |
 | HF 的 v41_model_mode | validation_crop，在存在 text_config 时检查其内部字段 |
-| 自检及入口收集 | 当前版本预期 29 passed，1 test collected |
+| 自检及入口收集 | 当前版本预期 32 passed，1 test collected |
 | 设备与数据 | 8 个可见训练设备，训练集至少 48 行，具备所需两列 |
 
 检查使用 PyArrow 读取元数据，不显示具体样本。若缺少 PyArrow，先在训练环境准备对应读表依赖。工具自检是合成证据检查，尚未训练模型。

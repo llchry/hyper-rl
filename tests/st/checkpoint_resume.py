@@ -19,6 +19,7 @@ import os
 import socket
 from pathlib import Path
 import subprocess
+import tempfile
 import uuid
 
 import pytest
@@ -33,6 +34,48 @@ from tests.st.st_cases import Case, EXAMPLES
 FLASH = Case("deepseek-v41-flash-resume-8npu", family="deepseek_v41", dp_shard=8)
 QWEN = Case("checkpoint-resume-8npu", dp_shard=8)
 SOURCES = {"B": "A", "D": "C"}
+
+
+def resolve_4l8e_hf(hf, rollout, output, *, allow_legacy=False):
+    """Stage only the missing crop declaration for a user-confirmed legacy 4L8E export."""
+    hf, rollout, output = hf.resolve(), rollout.resolve(), output.resolve()
+    config = json.loads((hf / "config.json").read_text(encoding="utf-8"))
+    text = config.get("text_config", config)
+    for directory in (hf, rollout):
+        if output.is_relative_to(directory):
+            raise ValueError(f"Keep results outside {directory}")
+        spec = checkpoint_text(directory)
+        if (spec["num_hidden_layers"], spec["n_routed_experts"]) != (4, 8):
+            raise ValueError(f"Expected 4L8E in {directory}")
+        raw = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+        for section in (raw, raw.get("text_config", {})):
+            if "v41_model_mode" in section and section["v41_model_mode"] != "validation_crop":
+                raise ValueError(f"Conflicting v41_model_mode in {directory}. Refusing to override it.")
+    if "v41_model_mode" in text:
+        return hf
+
+    sibling = hf.parent / "hf"
+    hint = ""
+    if hf == rollout and sibling != hf and (sibling / "config.json").is_file():
+        hint = f" Found {sibling}/config.json. Check whether RL_ST_MODEL should point to {sibling}."
+    if not allow_legacy:
+        raise ValueError(
+            f"Missing v41_model_mode in {hf}/config.json.{hint} "
+            "Only for confirmed legacy 4L8E training exports, set RL_ST_ALLOW_LEGACY_4L8E=1."
+        )
+    if (config.get("model_type") not in ("deepseek_v4", "deepseek_v41")
+            or "DeepseekV41ForCausalLM" not in config.get("architectures", [])):
+        raise ValueError("Expected DeepseekV41ForCausalLM training export")
+    # Keep a separate config for the whole job. The original vLLM export stays untouched.
+    view = Path(tempfile.mkdtemp(prefix="legacy-4l8e-hf-", dir=output))
+    text["v41_model_mode"] = "validation_crop"
+    if text is not config:
+        config["v41_model_mode"] = "validation_crop"
+    (view / "config.json").write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+    for item in hf.iterdir():
+        if item.name not in ("config.json", "__pycache__"):
+            (view / item.name).symlink_to(item, target_is_directory=item.is_dir())
+    return view
 
 
 def _flash_assets(model, report):
@@ -53,6 +96,9 @@ def _flash_assets(model, report):
                          runtime=os.getenv("DEEPSEEK_V41_RUNTIME") or ("native" if mode == "full" else "compat"),
                          layers=text["num_hidden_layers"], experts=text["n_routed_experts"],
                          rollout=str(rollout), hf_config=digest(text), rollout_config=digest(checkpoint_text(rollout)))
+    if os.getenv("RL_ST_ORIGINAL_4L8E_HF"):
+        report["v41"].update(declared=False, original_hf=os.environ["RL_ST_ORIGINAL_4L8E_HF"],
+                             mode_source="legacy_4l8e_override")
     return rollout
 
 

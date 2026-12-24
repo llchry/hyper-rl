@@ -48,6 +48,25 @@ echo "Console log: $log"
 exec > >(tee "$log") 2>&1
 echo "Action=$action  commit=$commit  runtime=$DEEPSEEK_V41_RUNTIME"
 echo "HF=$RL_ST_MODEL  vLLM=$VLLM_MODEL  data=$RL_ST_DATA"
+unset RL_ST_ORIGINAL_4L8E_HF
+effective_hf=$(python - <<'PY'
+import os
+from pathlib import Path
+from tests.st.checkpoint_resume import resolve_4l8e_hf
+
+try:
+    print(resolve_4l8e_hf(Path(os.environ["RL_ST_MODEL"]), Path(os.environ["VLLM_MODEL"]),
+                          Path(os.environ["RL_ST_RESULT_ROOT"]),
+                          allow_legacy=os.getenv("RL_ST_ALLOW_LEGACY_4L8E") == "1"))
+except (ValueError, OSError) as error:
+    raise SystemExit(str(error)) from error
+PY
+)
+if [[ ! "$effective_hf" -ef "$RL_ST_MODEL" ]]; then
+  export RL_ST_ORIGINAL_4L8E_HF="$RL_ST_MODEL"
+  export RL_ST_MODEL="$effective_hf" HF_MODEL="$effective_hf"
+  echo "Legacy 4L8E override: using validation_crop in $effective_hf/config.json only"
+fi
 python - <<'PY'
 import json, os, tempfile
 from pathlib import Path
