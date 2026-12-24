@@ -35,6 +35,16 @@ def _find_entry() -> Path:
 
 def test_train() -> None:
     """Run one Trainer rank with the case's resolved YAML configuration."""
+    job = os.environ.get("RL_ST_RESUME_JOB")
+    if job:
+        # Load training probes only in explicitly selected distributed workers.
+        from tests.st._resume_probe import observe  # pylint: disable=import-outside-toplevel
+        observe(job, Path(os.environ["RL_ST_CONFIG"]).parent / job, _run_entry)
+    else:
+        _run_entry()
+
+
+def _run_entry() -> None:
     entry = _find_entry()
     sys.argv = [str(entry), os.environ["RL_ST_CONFIG"]]
     if entry.is_file():

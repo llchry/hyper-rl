@@ -57,7 +57,8 @@ def available_port() -> int:
 
 
 def command(case: Case, model: Path, data: Path, output: Path, image: str,
-            devices: list[int], phase: int, name: str, master_port: int | None = None) -> list[str]:
+            devices: list[int], phase: int, name: str, master_port: int | None = None,
+            resume_job: str | None = None, rollout_model: Path | None = None) -> list[str]:
     """Use a fresh container for each phase, including checkpoint resume."""
     env = {
         "ASCEND_RT_VISIBLE_DEVICES": ",".join(map(str, devices[:case.world])),
@@ -75,6 +76,20 @@ def command(case: Case, model: Path, data: Path, output: Path, image: str,
         "HYPER_RL_ROLLOUT_ARTIFACT_DIR": "/results/rollouts",
         "HYPER_RL_ROLLOUT_ARTIFACT_STRATEGY": case.strategy,
     }
+    env["RL_ST_RESUME_JOB"] = resume_job or ""
+    env["RL_ST_V41_PREPARE"] = "1" if rollout_model is not None else ""
+    assets = None
+    if rollout_model is not None:
+        env.update(EP="1", EDP_SHARD="1", VLLM_ASCEND_ENABLE_NZ="0",
+                   VLLM_BATCH_INVARIANT="0", TASK_QUEUE_ENABLE="2", HCCL_DETERMINISTIC="true",
+                   HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1", TOKENIZERS_PARALLELISM="false",
+                   VLLM_NO_USAGE_STATS="1", HYPER_RL_VLLM_LEADER_FIRST="1")
+        for key in ("DEEPSEEK_V41_RUNTIME", "DEEPSEEK_V41_HCPRE"):
+            if os.environ.get(key):
+                env[key] = os.environ[key]
+        if os.environ.get("ENGRAM_ASSETS"):
+            assets = Path(os.environ["ENGRAM_ASSETS"]).resolve(strict=True)
+            env["ENGRAM_ASSETS"] = str(assets) if host_runner() else "/engram_assets.json"
     hccl_port = int(os.environ.get("RL_ST_HCCL_BASE_PORT", "62000"))
     if not 1024 <= hccl_port <= 65436:
         raise ValueError("RL_ST_HCCL_BASE_PORT must leave room for a 100-port range")
@@ -95,6 +110,10 @@ def command(case: Case, model: Path, data: Path, output: Path, image: str,
     mounts = [(ROOT, "/repo", True),
               (model, "/model", True), (data, "/data", True),
               (output, "/results", False)]
+    if rollout_model is not None:
+        mounts.append((rollout_model, "/rollout-model", True))
+    if assets:
+        mounts.append((assets, "/engram_assets.json", True))
     for path in ("/usr/local/dcmi", "/usr/local/Ascend/driver", "/etc/ascend_install.info"):
         mounts.append((Path(path), path, True))
     for host, container, readonly in mounts:
@@ -144,6 +163,8 @@ def resources(case: Case) -> tuple[Path, Path, str, list[int]]:
         pytest.skip(reason)
 
     model_key = "RL_ST_MODEL"
+    if case.family == "deepseek_v41" and not os.getenv(model_key) and os.getenv("HF_MODEL"):
+        model_key = "HF_MODEL"
     for key in (model_key, "RL_ST_DATA", "RL_ST_DEVICES"):
         if not os.environ.get(key):
             missing(f"Set {key} to run {case.name}")
@@ -152,7 +173,11 @@ def resources(case: Case) -> tuple[Path, Path, str, list[int]]:
         if not path.is_file():
             missing(f"Required asset missing: {path}")
     identity = json.loads((model / "config.json").read_text())
-    if identity.get("model_type") != case.family:
+    if case.family == "deepseek_v41":
+        if (identity.get("model_type") not in ("deepseek_v4", "deepseek_v41")
+                or "DeepseekV41ForCausalLM" not in identity.get("architectures", [])):
+            pytest.fail("Expected a DeepseekV41ForCausalLM training export for RL_ST_MODEL")
+    elif identity.get("model_type") != case.family:
         pytest.fail(f"{model_key} has model_type={identity.get('model_type')}, expected {case.family}")
     if case == GRPO_MOE and (identity.get("num_hidden_layers"), identity.get("num_experts")) != (48, 128):
         pytest.fail("Expected the full 48-layer, 128-expert Qwen3-30B-A3B checkpoint")

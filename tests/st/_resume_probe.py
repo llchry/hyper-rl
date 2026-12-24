@@ -1,0 +1,266 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Worker-only observation of production SyncTrainer and DCP boundaries."""
+
+from contextlib import ExitStack
+import hashlib
+from importlib.metadata import PackageNotFoundError, version
+import json
+from pathlib import Path
+import pickle
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+import torch.distributed as dist
+
+from hyper_rl.trainer import checkpoint as backend
+from hyper_rl.trainer.sync import SyncTrainer
+from tests.st.resume_checks import digest
+
+
+def _versions():
+    result = {}
+    for key in ("torch", "torch-npu", "torchdata", "transformers", "hyper-parallel", "vllm", "vllm-ascend"):
+        try:
+            result[key] = version(key)
+        except PackageNotFoundError:
+            result[key] = None
+    return result
+
+
+def _describe(value):
+    """Reduce one local shard at a time without retaining model storage."""
+    if isinstance(value, torch.Tensor):
+        local = getattr(value, "_local_tensor", value).detach().cpu().contiguous()
+        raw = local.reshape(-1).view(torch.uint8).numpy()
+        return {"shape": list(local.shape), "dtype": str(local.dtype),
+                "sha256": hashlib.sha256(raw).hexdigest()}
+    if isinstance(value, dict):
+        return {repr(key): _describe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return {"type": type(value).__name__, "items": [_describe(item) for item in value]}
+    if isinstance(value, bytes):
+        return {"bytes": hashlib.sha256(value).hexdigest()}
+    if value is None or isinstance(value, (int, float, str, bool)):
+        return value
+    raise TypeError(f"Unsupported checkpoint evidence type {type(value)}")
+
+
+def _rng(trainer):
+    resources = trainer.checkpoints.resources
+    return {"cpu_rng": torch.get_rng_state(), "device_rng": resources.device_handle.get_rng_state(trainer.device)}
+
+
+def _next_rng(trainer, state):
+    outputs = {}
+    for key, device in (("cpu_rng", "cpu"), ("device_rng", trainer.device)):
+        generator = torch.Generator(device=device)
+        generator.set_state(state[key].cpu())
+        outputs[key] = _describe(torch.rand(8, device=device, generator=generator))
+    return outputs
+
+
+def _runtime(trainer, state):
+    evidence = {key: _describe(value) for key, value in state.items()}
+    evidence["next_rng"] = _next_rng(trainer, state)
+    return evidence
+
+
+def _progress(state):
+    return {key: getattr(state, key) for key in ("global_step", "epoch", "consumed_samples", "consumed_tokens")}
+
+
+def _model(trainer):
+    return _describe(trainer.actor.actor_model.state_dict())
+
+
+def _lr(trainer):
+    return [float(group["lr"]) for group in trainer.actor.optimizer.param_groups]
+
+
+def _adam(trainer):
+    """Inspect already initialized state only, without creating missing moment buffers."""
+    steps = []
+    nonzero = False
+    for optimizer in trainer.actor.optimizer.chained_optimizers:
+        for state in optimizer.state.values():
+            if "exp_avg" in state and "exp_avg_sq" in state and "step" in state:
+                step = state["step"]
+                steps.append(int(getattr(step, "_local_tensor", step)))
+                moment = state["exp_avg"]
+                if not nonzero:
+                    nonzero = bool(getattr(moment, "_local_tensor", moment).detach().ne(0).any().item())
+    return max(steps, default=0), nonzero
+
+
+def _install(stack, trainer, record):
+    """Use the existing serialization and decode calls as the S0 and S1 observation points."""
+    manager = trainer.checkpoints
+    state = trainer.state
+    actor = trainer.actor
+    engine = trainer.rollout_engine
+    row = {}
+    original_save, original_load = backend.dcp_save, backend.dcp_load
+    original_begin, original_step = manager.begin, trainer._train_step
+    original_commit = manager._write_metadata
+    original_generate, original_update = trainer.rollout_manager.generate, actor.update
+    original_publish, original_opt = engine.update_weights, actor._optimizer_step
+    original_next = trainer._next_batch
+    initial_rng = _describe(_rng(trainer))
+    initial_model = digest(_model(trainer))
+    initial_lr = _lr(trainer)
+    start_adam = 0
+
+    def save(data, **kwargs):
+        if state.global_step == 2 and "model" in data:
+            record["S0"] = {"model": _describe(data["model"]), "progress": _progress(state)}
+        return original_save(data, **kwargs)
+
+    def commit(directory, current):
+        original_commit(directory, current)
+        record["saves"].append(current.global_step)
+
+    def serialize(data):
+        if state.global_step == 2:
+            before = _describe(_rng(trainer))
+            record["S0"].update(_runtime(trainer, data))
+            record["probe_neutral"] &= before == _describe(_rng(trainer))
+        return pickle.dumps(data)
+
+    def load(data, **kwargs):
+        result = original_load(data, **kwargs)
+        if "model" in data:
+            progress = Path(manager.load_path, "extra_state.json")
+            record["S1"] = {"model": _describe(data["model"]), "progress": json.loads(progress.read_text())}
+        else:
+            record["S1"].update(_runtime(trainer, data["runtime"]))
+        return result
+
+    def begin(current):
+        nonlocal initial_model, initial_lr, start_adam
+        original_begin(current)
+        if manager.load_path:
+            rng = _rng(trainer)
+            restored = _runtime(trainer, dict(rng, optimizer=manager._optimizer_state_dict(),
+                                              scheduler=actor.lr_scheduler.state_dict()))
+            restored.update(model=_model(trainer), progress=_progress(current))
+            record["S2"] = restored
+            initial_model = digest(restored["model"])
+            initial_lr = _lr(trainer)
+            start_adam = _adam(trainer)[0]
+            record["probe_neutral"] &= _describe(rng) == _describe(_rng(trainer))
+
+    def next_batch(iterator):
+        # The trainer has already created the iterator. Do not create or advance a second one.
+        if manager.load_path and "dataloader" not in record["S2"]:
+            before = _describe(_rng(trainer))
+            record["S2"]["dataloader"] = _describe(trainer.train_dataloader.state_dict())
+            record["probe_neutral"] &= before == _describe(_rng(trainer))
+        return original_next(iterator)
+
+    def publish(snapshot):
+        if manager.load_path and not record["steps"] and snapshot.version == 2:
+            same = snapshot.payload is actor.actor_model and digest(_model(trainer)) == initial_model
+            result = original_publish(snapshot)
+            record["publication"] = [snapshot.version, same]
+            return result
+        return original_publish(snapshot)
+
+    def generate(prompt_records, policy_version):
+        rng = _rng(trainer)
+        row.update(owner=bool(engine.is_request_owner), requested=policy_version,
+                   admitted=engine.policy_version, rng=_describe(rng),
+                   next_rng=_next_rng(trainer, rng))
+        record["probe_neutral"] &= row["rng"] == _describe(_rng(trainer))
+        return original_generate(prompt_records=prompt_records, policy_version=policy_version)
+
+    def update(experience):
+        mask = experience.action_mask.detach().bool()
+        row.update(tokens=_describe(experience.sequences), mask=_describe(mask),
+                   attention=_describe(experience.attention_mask),
+                   responses=int(mask.any(dim=1).sum().item()), valid_tokens=int(mask.sum().item()),
+                   served=[item.worker_policy_version for item in experience.trajectories],
+                   trajectory_ids=[item.trajectory_id for item in experience.trajectories])
+        result = original_update(experience)
+        row.update(loss=float(result.total_loss), grad_norm=float(result.gradient_norm))
+        return result
+
+    def optimizer_step():
+        row["lr"].append(_lr(trainer))
+        return original_opt()
+
+    def train_step(batch):
+        row.clear()
+        row.update(lr=[], samples=batch["sample_indices"], prompt_ids=batch["prompt_ids"],
+                   prompt=_describe([batch["input_ids"], batch["attention_mask"]]))
+        original_step(batch)
+        step = state.global_step
+        row.update(step=step, epoch=state.epoch, published=engine.policy_version, after_lr=_lr(trainer))
+        record["steps"].append(dict(row))
+        record["lr_changed"] |= row["after_lr"] != initial_lr
+        if step == (3 if manager.load_path else 2):
+            record["updated"] = digest(_model(trainer)) != initial_model
+            record["rng_used"] = initial_rng != _describe(_rng(trainer))
+            count, nonzero = _adam(trainer)
+            record["adam_advanced"] = count > start_adam and nonzero
+        if step % 2 == 0:
+            directory = manager.directory(step)
+            marker = json.loads((directory / "checkpoint_complete.json").read_text())
+            if (marker["step"] != step or marker["world_size"] != 8 or not marker["optimizer_fp32_main_params"]
+                    or not (directory / f"rank_{dist.get_rank()}").is_dir()):
+                raise RuntimeError(f"Incomplete or incompatible commit at {directory}")
+            if not record["saves"] or record["saves"][-1] != step:
+                raise RuntimeError("Stop requested before all ranks acknowledged the checkpoint")
+            if record["job"] == "C" and step == 2:
+                dist.barrier()
+                state.max_steps = step
+
+    for obj, key, wrapper in (
+        (backend, "pickle", SimpleNamespace(dumps=serialize)), (backend, "dcp_save", save),
+        (backend, "dcp_load", load), (manager, "_write_metadata", commit), (manager, "begin", begin),
+        (trainer, "_next_batch", next_batch),
+        (engine, "update_weights", publish), (trainer.rollout_manager, "generate", generate),
+        (actor, "update", update), (actor, "_optimizer_step", optimizer_step), (trainer, "_train_step", train_step),
+    ):
+        stack.enter_context(patch.object(obj, key, wrapper))
+
+
+def observe(job, output, entry):
+    """Install probes only inside one dedicated training rank and restore all wrappers on exit."""
+    original = SyncTrainer.train
+
+    def train(trainer):
+        target = Path(output) / f"rank_{dist.get_rank()}.json"
+        maximum = trainer.state.max_steps
+        record = dict(job=job, rank=dist.get_rank(), dp=int(trainer.parallel_dims.dp_rank),
+                      steps=[], saves=[], max_steps=maximum, closed=False, lr_changed=False, probe_neutral=True,
+                      hardware=torch.npu.get_device_name(trainer.device),
+                      versions=_versions())
+        if trainer.evaluator is not None or trainer.checkpoints.config.get("save_final", True):
+            raise ValueError("Disable evaluation and final export for controlled loop termination")
+        if maximum != 4 or len(trainer.train_dataloader) != 3 or trainer.parallel_dims.dp_size != 8:
+            raise ValueError("Expected four steps, three batches per epoch and DP8")
+        try:
+            with ExitStack() as stack:
+                _install(stack, trainer, record)
+                original(trainer)
+                record["closed"] = True
+        finally:
+            trainer.state.max_steps = maximum
+            target.write_text(json.dumps(record, allow_nan=False), encoding="utf-8")
+
+    with patch.object(SyncTrainer, "train", train):
+        entry()

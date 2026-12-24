@@ -1,0 +1,273 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Explicit phase-0 tests for the optional ST checkout. No Torch required."""
+
+from copy import deepcopy
+import json
+import random
+
+import pytest
+import yaml
+
+from tests.st import _launch, checkpoint_resume as suite
+from tests.st.checkpoint_resume import prepare_job
+from tests.st.resume_checks import Checks, expected_batch
+
+
+def _job(name, rank):
+    """Use distinguishable local states and a globally aligned mock training history."""
+    state = dict(model={"weight": rank}, optimizer=dict(exp_avg=1, exp_avg_sq=2, step=2,
+                                                       fp32_from_fp16_params=[0.9984]),
+                 scheduler={"epoch": 2}, dataloader={"yielded": 2}, cpu_rng=[0, 1], device_rng=[2, 3],
+                 progress={"global_step": 2}, next_rng=[4, 5])
+    record = dict(job=name, rank=rank, dp=rank, max_steps=4, closed=True, hardware="fixture",
+                  versions={"test": "1"}, updated=True, rng_used=True, lr_changed=True, probe_neutral=True,
+                  adam_advanced=True, steps=[], saves=[])
+    if name in ("B", "D"):
+        record.update(S1=deepcopy(state), S2=deepcopy(state), publication=[2, True])
+    else:
+        record["S0"] = state
+    for i in range(3 if name in ("B", "D") else 1, 3 if name == "C" else 5):
+        epoch, samples = expected_batch(i, rank)
+        record["steps"].append(dict(step=i, epoch=epoch, samples=samples, prompt_ids=samples.copy(),
+                                    prompt={"tokens": [i], "mask": [1]}, tokens=[i], mask=[1], attention=[1],
+                                    owner=True, trajectory_ids=["entry"], rng=[i], next_rng=[i + 1],
+                                    lr=[[i]], after_lr=[i + 1],
+                                    responses=1, valid_tokens=1, requested=i - 1, admitted=i - 1,
+                                    served=[i - 1], published=i))
+        if i % 2 == 0:
+            record["saves"].append(i)
+    return record
+
+
+def _check(mutate=None, pair="F"):
+    source, resumed = "AB" if pair == "F" else "CD"
+    left = {i: _job(source, i) for i in range(8)}
+    right = {i: _job(resumed, i) for i in range(8)}
+    if mutate:
+        mutate(right)
+    checks = Checks()
+    checks.job(source, left)
+    checks.job(resumed, right)
+    checks.pair(pair, left, right)
+    return checks
+
+
+@pytest.mark.parametrize("path", [
+    ("S2", "model", "weight"), ("S2", "optimizer", "exp_avg"), ("S2", "optimizer", "exp_avg_sq"),
+    ("S2", "optimizer", "step"), ("S2", "optimizer", "fp32_from_fp16_params", 0),
+    ("S2", "device_rng", 0), ("steps", 0, "samples", 0), ("steps", 0, "prompt", "tokens", 0),
+    ("steps", 0, "prompt", "mask", 0), ("steps", 0, "served", 0), ("steps", 0, "lr", 0, 0),
+], ids=[f"SELF-{i:03d}" for i in range(1, 12)])
+def test_single_change(path):
+    """One altered value must produce a localized failure."""
+    def mutate(records):
+        node = records[3]
+        for key in path[:-1]:
+            node = node[key]
+        node[path[-1]] += 1
+
+    checks = _check(mutate)
+    assert checks.status == "FAIL" and any("rank_3" in error for error in checks.errors), checks.errors
+
+
+def test_missing_rank():
+    """SELF-012: no record is inconclusive, even when every other rank agrees."""
+    checks = _check(lambda records: records.pop(7))
+    assert checks.status == "INCONCLUSIVE" and checks.missing, checks.errors
+
+
+def test_swapped_state():
+    """SELF-013: rank identifiers alone cannot certify the restored shards."""
+    def swap(records):
+        for key in ("S1", "S2"):
+            records[0][key], records[1][key] = records[1][key], records[0][key]
+
+    checks = _check(swap)
+    assert checks.status == "FAIL" and any("S0-S1" in error for error in checks.errors), checks.errors
+
+
+@pytest.mark.parametrize("pair", ["F", "N"])
+def test_matching(pair):
+    """SELF-014: complete matching histories must pass both independent contracts."""
+    checks = _check(pair=pair)
+    assert checks.status == "PASS", (checks.errors, checks.missing)
+
+
+def test_independent_restart():
+    """N has no same-source generation RNG reference, but still checks DP samples."""
+    def mutate(records):
+        records[4]["steps"][0]["samples"].reverse()
+
+    assert _check(mutate, pair="N").status == "FAIL", "Wrong next samples escaped the independent oracle"
+
+
+def test_sampler_epoch():
+    """Verify the whole shuffled epoch, dropped tail and absence of global RNG consumption."""
+    before = random.getstate()
+    batches = [expected_batch(step, rank, size=51) for step in range(1, 4) for rank in range(8)]
+    indices = list(range(51))
+    random.Random(42).shuffle(indices)
+    assert sorted(x for _, batch in batches for x in batch) == sorted(indices[:48]), "Wrong DP tail"
+    assert expected_batch(4, 0)[0] == 1 and expected_batch(3, 0)[0] == 0, "Wrong epoch boundary"
+    assert random.getstate() == before, "Sampler check advanced the training RNG"
+
+
+def test_horizon(tmp_path):
+    """No phase may shorten scheduler construction or overwrite another job."""
+    for job in "ABCD":
+        config = prepare_job(job, 18000, tmp_path, tmp_path, tmp_path)
+        train = config["train"]
+        assert train["max_steps"] == 4 and train["optimizer"]["fp32_main_params"], job
+        assert train["optimizer"]["lr_warmup_ratio"] > 0 and not config["evaluation"]["enabled"], job
+        source = {"B": "A", "D": "C"}.get(job)
+        expected = str(tmp_path / source / "checkpoints/step_2") if source else None
+        assert train["checkpoint"]["load_path"] == expected, job
+        assert train["checkpoint"]["output_dir"] == str(tmp_path / job / "checkpoints"), job
+
+
+def _exports(root, monkeypatch, mode="full"):
+    """Provide file identities for preflight without loading weights."""
+    hf, rollout = root / "hf", root / "vllm"
+    text = dict(model_type="deepseek_v4", architectures=["DeepseekV41ForCausalLM"],
+                v41_model_mode=mode, num_hidden_layers=4, n_routed_experts=4, num_experts_per_tok=2)
+    for path, config in ((hf, text), (rollout, {"text_config": text})):
+        path.mkdir()
+        (path / "config.json").write_text(json.dumps(config))
+        (path / "tokenizer.json").touch()
+        (path / "model.safetensors").touch()
+    for split in ("train", "test"):
+        (root / f"{split}.parquet").touch()
+    monkeypatch.setenv("VLLM_MODEL", str(rollout))
+    monkeypatch.setenv("RL_ST_MODEL", str(hf))
+    monkeypatch.setenv("RL_ST_DEVICES", "0,1,2,3,4,5,6,7")
+    monkeypatch.setenv("RL_ST_DATA", str(root))
+    monkeypatch.setenv("RL_ST_BACKEND", "host")
+    monkeypatch.setenv("RL_ST_V41_MODE", "full")
+    monkeypatch.delenv("RL_ST_RESUME_MODEL", raising=False)
+    return hf, rollout
+
+
+@pytest.mark.parametrize("flash", [True, False])
+@pytest.mark.parametrize("gap", [False, True])
+def test_four_job_reporting(tmp_path, monkeypatch, gap, flash):
+    """Exercise serial execution and report aggregation with synthetic worker records."""
+    if flash:
+        hf, rollout = _exports(tmp_path, monkeypatch)
+    else:
+        monkeypatch.setenv("RL_ST_RESUME_MODEL", "qwen3")
+        monkeypatch.setattr(suite.runtime, "resources", lambda _: (tmp_path, tmp_path, "", list(range(8))))
+    order = []
+    monkeypatch.setattr(suite.runtime, "host_runner", lambda: True)
+    monkeypatch.setattr(suite.runtime, "command", lambda *args, **kwargs: kwargs["resume_job"])
+
+    def execute(job, output, phase, *_):
+        order.append(job)
+        path = output / job
+        config = yaml.safe_load((output / f"phase-{phase}.yaml").read_text(encoding="utf-8"))
+        if flash:
+            assert config["model"]["weights_path"] == str(hf.resolve()), job
+            assert config["rollout"]["vllm"]["model_path"] == str(rollout.resolve()), job
+            assert config["model"]["registry_name"] == "deepseek_v41", job
+            assert config["train"]["micro_batch_size"] == 1, job
+            assert config["train"]["response_mini_batch_size"] == 8, job
+            assert config["rollout"]["collect_log_probs"], job
+            assert config["data"]["prompt_column"] == "question", job
+            (output / f"phase-{phase}.prepared.yaml").write_text(yaml.safe_dump(config))
+        if job in "AC":
+            directory = path / "checkpoints/step_2"
+            directory.mkdir(parents=True)
+            (directory / "resolved_config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+        for rank in range(8):
+            if gap and job == "D" and rank == 3:
+                continue
+            (path / f"rank_{rank}.json").write_text(json.dumps(_job(job, rank)), encoding="utf-8")
+
+    monkeypatch.setattr(suite.runtime, "execute", execute)
+    report = {"jobs": {}, "status": "RUNNING"}
+    checks = Checks()
+    suite._run(tmp_path, report, checks)
+    suite._report(tmp_path, report, checks)
+    assert order == list("ABCD"), order
+    expected = "INCONCLUSIVE" if gap else "PASS"
+    assert json.loads((tmp_path / "result.json").read_text())["status"] == expected, report
+    assert expected in (tmp_path / "report.md").read_text(encoding="utf-8"), report
+
+
+@pytest.mark.parametrize("field", ["updated", "adam_advanced"])
+def test_inactive_baseline(field):
+    """No update across all local shards cannot establish recovery."""
+    def deactivate(records):
+        for record in records.values():
+            record[field] = False
+
+    assert _check(deactivate).status == "INCONCLUSIVE", field
+
+
+def test_crop_is_explicit(tmp_path, monkeypatch):
+    """The full-model default cannot silently run a declared validation crop."""
+    hf, rollout = _exports(tmp_path, monkeypatch, "validation_crop")
+    with pytest.raises(ValueError, match="validation_crop"):
+        suite._flash_assets(hf, {})
+    monkeypatch.setenv("RL_ST_V41_MODE", "validation_crop")
+    report = {}
+    assert suite._flash_assets(hf, report) == rollout.resolve(), report
+    assert report["v41"]["mode"] == "validation_crop", report
+
+
+def test_v41_mismatch(tmp_path, monkeypatch):
+    """Reject incompatible training and inference exports before scheduling Job A."""
+    _, rollout = _exports(tmp_path, monkeypatch)
+    path = rollout / "config.json"
+    config = json.loads(path.read_text())
+    config["text_config"]["n_routed_experts"] = 8
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="n_routed_experts mismatch"):
+        suite._run(tmp_path, {}, Checks())
+
+
+def test_v41_runtime_staging(tmp_path, monkeypatch):
+    """The selected phase owns all paths, including when inherited shell variables are stale."""
+    phase = tmp_path / "phase-2.yaml"
+    phase.write_text("model: {}")
+    for key in ("HF_MODEL", "VLLM_MODEL", "TRAIN_DATA", "PYTHONPATH", "TORCH_EXTENSIONS_DIR"):
+        monkeypatch.setenv(key, "stale")
+    work = tmp_path / "phase-2-runtime"
+
+    def prepare(args, check):
+        assert check and args[1].endswith("deepseek_v41_runtime.py"), args
+        assert args[-2:] == [str(work), str(phase)], args
+        assert "HF_MODEL" not in _launch.os.environ and "TRAIN_DATA" not in _launch.os.environ
+        (work / "launch.yaml").write_text("prepared: true")
+
+    monkeypatch.setattr(_launch.subprocess, "run", prepare)
+    prepared = _launch._prepare_v41(phase)
+    assert prepared.parent == tmp_path and yaml.safe_load(prepared.read_text())["prepared"], prepared
+    assert _launch.os.environ["PYTHONPATH"].startswith(str(work)), "Missing staged vLLM runtime"
+
+
+@pytest.mark.parametrize("backend", ["host", "docker"])
+def test_v41_launch_paths(tmp_path, monkeypatch, backend):
+    """Both backends stage the V4.1 runtime and isolate the inference export."""
+    hf, rollout = _exports(tmp_path, monkeypatch)
+    monkeypatch.setenv("RL_ST_BACKEND", backend)
+    monkeypatch.delenv("ENGRAM_ASSETS", raising=False)
+    for key in ("getuid", "getgid"):
+        monkeypatch.setattr(suite.os, key, lambda: 1000, raising=False)
+    args = suite.runtime.command(suite.FLASH, hf, tmp_path, tmp_path, "image", list(range(8)), 1,
+                                 "job", resume_job="A", rollout_model=rollout)
+    assert "RL_ST_V41_PREPARE=1" in args and "EP=1" in args, args
+    if backend == "docker":
+        assert f"{rollout}:/rollout-model:ro" in args, args
