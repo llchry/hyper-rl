@@ -1,0 +1,300 @@
+# 昇腾 A3 单机 8 卡 · DeepSeek V4.1 Flash 4L8E 断点续训实操
+
+**目标**　在 A3（910C）上使用已有的 4 层、8 路由专家减层权重，验证同步 GRPO 的同源分叉恢复及正常停止后重启。[启动脚本](../tests/st/run_a3_4l8e_resume.sh) 和[续训测试入口](../tests/st/checkpoint_resume.py) 随仓库一起提供。
+
+**先确认两个容易混淆的点。** 4L8E 的 8 表示模型中配置的路由专家数。当前续训入口使用 DP8、TP1、EP1、EDP1、CP1，推理 DP8、TP1、PCP1。设置 EP=8 不会把此入口变成 EP8 测试。已有 V4.1 示例的 4L4E 和 8L8E 结果不能当作 4L8E 的实测结果。
+
+文中的通过值均为预期，实际结论以本次运行的报告为准。请按顺序执行，任一阶段失败先定位，保留日志。
+
+## 1. 进入已有 A3 训练环境
+
+推荐在已经能够运行 DeepSeek V4.1 的训练容器内执行，选择 host 模式，即在当前环境直接启动。不要在里面再次创建 Docker 容器。确认已挂载模型、GSM8K、可写输出盘和代码仓库。
+
+使用 Bash，建议在 tmux 会话内操作，下面各节在同一个终端执行。
+
+### 1.1 获取测试分支并记录版本
+
+若已有干净的测试仓库，直接进入根目录后执行 1.2。否则新建独立目录，避免影响已有 EP 分支或覆盖旧实验。
+
+```bash
+git clone --single-branch --branch test/checkpoint-resume \
+  https://github.com/llchry/hyper-rl.git hyper-rl-4l8e
+cd hyper-rl-4l8e
+bash tests/st/run_a3_4l8e_resume.sh --help
+```
+
+后续更新时，在上述克隆目录内确认当前分支为 test/checkpoint-resume 且工作区干净，然后执行以下命令。既有实验需要复现时，保留原提交号并在单独目录检出该版本。一次实验期间不要切换版本。
+
+```bash
+git status -sb
+git pull --ff-only
+git rev-parse HEAD
+```
+
+离线服务器可从联网机器拷贝上面的整个新目录，包括 .git 和 .artifacts。单独复制 tests 目录可能丢失版本和运行时资源。不要套用旧的 79e991e 压缩包。
+
+### 1.2 核查代码和运行环境
+
+```bash
+pwd
+git log -1 --oneline
+git status --short
+ls -l tests/st/checkpoint_resume.py tests/st/_resume_probe.py \
+  examples/gsm8k/scripts/run_deepseek_v41_parallel.sh
+python -V
+npu-smi info
+df -h /dev/shm
+free -h
+```
+
+记录 git log 显示的提交号，核对四阶段日志及 result.json 中的 commit。使用项目已验证的 Python 3.12、CANN、torch_npu、HyperParallel wheel、vLLM 和 vLLM-Ascend。检查 8 个训练设备可见且空闲。若手动进入容器后无法导入 acl，按镜像路径先加载 CANN，例如执行 `source /usr/local/Ascend/cann/set_env.sh`，或使用该镜像对应的 ascend-toolkit/set_env.sh。不要覆盖原有 CANN 的 PYTHONPATH。
+
+## 2. 确认模型目录并配置变量
+
+### 2.1 只有一个模型目录怎么办
+
+先在模型挂载点下找出实际包含 config.json、tokenizer.json 和 safetensors 的目录。路径按机器修改。
+
+```bash
+find /models -maxdepth 4 -name config.json -print
+```
+
+| 现有文件 | 如何指定 |
+| --- | --- |
+| 同一导出下有 hf/ 和 vllm/ 两个子目录 | RL_ST_MODEL 指向 hf，VLLM_MODEL 指向 vllm，两者必须来自同一份 4L8E 策略 |
+| 只有一套文件，训练和推理都支持其格式 | 两个变量可以先指向同一路径，再执行 preflight 和 reload 确认 |
+| 只有训练导出，推理需要不同命名、索引或嵌套配置 | 需要与训练权重配套的推理导出。直接复制目录或重命名不能转换格式 |
+
+不要把变量指向旧实验的 step_2。原始模型目录用于初始化，B 和 D 的续训路径由测试自动生成。训练和推理配置维度相符只能证明结构兼容，Flash 身份仍需要通过模型导出记录确认。
+
+### 2.2 设置路径
+
+以下选用单目录方案。请修改模型、数据、结果三个绝对路径。若有两份导出，按注释修改第二个变量。数据目录需要 train.parquet 和 test.parquet，训练集至少 48 条可用记录，列名为 question 和 answer。
+
+```bash
+export RL_ST_MODEL=/models/DeepSeek-V4.1-Flash-4L8E
+export VLLM_MODEL="$RL_ST_MODEL"
+# 分离导出时替换上面两行，例如
+# export RL_ST_MODEL=/models/DeepSeek-V4.1-Flash-4L8E/hf
+# export VLLM_MODEL=/models/DeepSeek-V4.1-Flash-4L8E/vllm
+export RL_ST_DATA=/data/gsm8k
+export RL_ST_RESULT_ROOT=/output/hyper-rl-4l8e-resume
+export RL_ST_DEVICES=0,1,2,3,4,5,6,7
+export RL_ST_RESUME_MODEL=deepseek_v41_flash
+export RL_ST_V41_MODE=validation_crop
+export DEEPSEEK_V41_RUNTIME=compat
+export RL_ST_BACKEND=host
+export RL_ST_TIMEOUT=3600
+export RL_ST_HCCL_BASE_PORT=62000
+export HYPER_PARALLEL_PLATFORM=torch
+unset EP EDP_SHARD DEEPSEEK_V41_HCPRE ENGRAM_ASSETS
+# 若有独立的、与本模型匹配的 Engram 文件，在此取消注释并修改路径
+# export ENGRAM_ASSETS=/models/DeepSeek-V4.1-Flash-4L8E/engram_assets.json
+mkdir -p "$RL_ST_RESULT_ROOT"
+df -h "$RL_ST_RESULT_ROOT"
+```
+
+- **减层模式** 必须显式选择 validation_crop。脚本自动设置该模式，直接调用 pytest 时要保留上述环境变量。HF 配置也必须声明 validation_crop。若旧导出没有标记，请先查清导出方式及 Engram 布局，不能为了通过检查而改成 full 或随意补字段。
+- **镜像兼容性** 仓库对裁剪模式默认使用 compat，主要适配旧 A3 镜像。如果你已有同一 4L8E 模型在修复版镜像上跑通的 native 配置，执行 `export DEEPSEEK_V41_RUNTIME=native` 沿用它。切换 runtime 不会改变模型布局。
+- **Engram** 优先使用 ENGRAM_ASSETS，其次训练目录中的 engram_assets.json。都没有时，框架会尝试从推理配置重建，裁剪模型需有 v41_engram_bucket_base 和 v41_engram_table_pad_multiple。不要挪用 4L4E 或 8L8E 资源。
+- **磁盘与通信** 输出目录应支持符号链接，位于模型目录之外。预留 5 份模型、FP32 主参数、Adam 状态和临时空间。检查 62000–62099、62599、62600–62799 与其他作业无冲突。正式测试超时按单个作业计算，并非四个作业总计 3600 秒。
+
+## 3. 使用配套脚本分步验证
+
+### 3.1 先做静态检查和自检
+
+```bash
+bash tests/st/run_a3_4l8e_resume.sh check
+```
+
+脚本会检查两端配置、4L8E、权重索引、数据、符号链接、设备、依赖和测试框架。关键预期如下。
+
+| 字段或输出 | 预期 |
+| --- | --- |
+| num_hidden_layers / n_routed_experts | 两端均为 4 / 8 |
+| num_experts_per_tok | 1 到 8 之间，按真实模型配置，不要求等于 8 |
+| HF 顶层 model_type | deepseek_v4 或 deepseek_v41 |
+| HF 顶层 architectures | 包含 DeepseekV41ForCausalLM |
+| HF 的 v41_model_mode | validation_crop，在存在 text_config 时检查其内部字段 |
+| 自检及入口收集 | 当前版本预期 29 passed，1 test collected |
+| 设备与数据 | 8 个可见训练设备，训练集至少 48 行，具备所需两列 |
+
+检查使用 PyArrow 读取元数据，不显示具体样本。若缺少 PyArrow，先在训练环境准备对应读表依赖。工具自检是合成证据检查，尚未训练模型。
+
+### 3.2 运行 V4.1 运行时预检
+
+```bash
+bash tests/st/run_a3_4l8e_resume.sh preflight
+```
+
+预期日志含 `model=validation_crop layers=4 experts=8 ep=1 edp_shard=1` 和 `model and runtime preflight passed`。该步骤准备 HF/vLLM 运行时视图、Engram 及兼容文件，不执行训练，不证明显存足够。
+
+### 3.3 在 8 卡上验证两端加载及原权重重新发布
+
+```bash
+bash tests/st/run_a3_4l8e_resume.sh reload
+```
+
+此项实际占卡，请等它退出并释放资源后再跑下一项。特别适合首次使用单目录的场景。仓库的 _deepseek_v41_reload.py 会先生成一次，随后在不执行优化器更新的条件下发布同一 Actor，再生成一次。检查 Worker 版本从 0 到 1、非空响应掩码一致、贪心 Token 一致、有效位置的 LogProb 有限且绝对差不超过 0.01。预期日志有各 Rank 的 reload=0->1、mean_abs、max_abs，并以 completed reload 收尾。
+
+这里的 0.01 仅属于原权重重载探针。持久化状态恢复仍要求严格一致。若单目录在本环节出现权重名称、分片索引、Engram 或推理加载错误，先确认配套 vLLM 导出，保留日志，不要放宽阈值。
+
+### 3.4 执行正式续训
+
+```bash
+bash tests/st/run_a3_4l8e_resume.sh resume
+```
+
+此命令仅执行一次。它调用 pytest，框架自动启动各阶段的 8 个进程。不要外套 torchrun、不要手动杀进程、不要改 max_steps。记下 Console log 和 Resume evidence 两行路径。脚本保留 pytest 退出码。
+
+## 4. 正式测试期间应看到什么
+
+| 日志 | 作业 | 应执行的 Step | 来源和预期 |
+| --- | --- | --- | --- |
+| phase-1.log | A | 1、2、3、4 | Step 2 保存后原进程继续，保存 Step 4 |
+| phase-2.log | B | 3、4 | 加载 A/checkpoints/step_2，验证同源分叉 |
+| phase-3.log | C | 1、2 | Step 2 提交后所有 Rank 正常退出 |
+| phase-4.log | D | 3、4 | 加载 C/checkpoints/step_2，验证正常重启 |
+
+固定 max_steps=4、save_steps=2、训练及推理 DP8 TP1、EP1、CP1、每 DP 批量 2、每个 Prompt 4 个候选、micro_batch_size=1、response_mini_batch_size=8、seed=42、开启 Shuffle、FP32 主参数和变动 LR。Step 3 是首次恢复更新，Step 4 应进入下一 Epoch。关闭最终 HF 导出和评估，没有 hf 目录属于预期。同步 consumed_samples 和 consumed_tokens 可能一直为零，实际进度以样本轨迹为准。
+
+运行中在另一终端查看启动日志中 Resume evidence 指向的目录。先设置 run 为该绝对路径，再执行 `ls -lh "$run"` 和 `tail -f "$run/phase-1.log"`，后续替换阶段编号。分布式启动器可能在子进程结束时才集中输出日志。
+
+每步共 8 × 2 = 16 条 Prompt，配置每条生成 4 个候选。每个 Epoch 有 3 批。A 训练 4 步，B、C、D 各 2 步，总计 10 个逻辑更新。F 对比 A/B 的同源历史，N 用 C/D 验证正常退出，并独立预测恢复后采样顺序。
+
+按 48 条、seed=42 和当前采样器，逻辑 DP 0 的样本索引应为下表。这里是数据集行索引，不是业务 prompt_id。跨 Epoch 出现相同索引可以合法。
+
+| Step | Epoch | DP 0 样本索引 | 生成策略 → 更新后策略 |
+| --- | --- | --- | --- |
+| 1 | 0 | 29、12 | 0 → 1 |
+| 2 | 0 | 28、20 | 1 → 2 |
+| 3 | 0 | 13、6 | 2 → 3 |
+| 4 | 1 | 13、10 | 3 → 4 |
+
+在监控终端将 run 改为本轮真实目录。每阶段结束才会写出部分 Rank 文件。控制台打印可能有缓冲，尚未刷出日志不能单独作为挂起依据。
+
+```bash
+run=/output/hyper-rl-4l8e-resume/resume-替换为本轮编号
+ls -lh "$run"
+cat "$run/result.json"
+npu-smi info
+du -sh "$run"/[ABCD]/checkpoints 2>/dev/null || true
+# 按当前阶段替换数字，仅在监控终端执行
+tail -f "$run/phase-1.log"
+```
+
+## 5. 不使用配套脚本时的原生命令
+
+若已按第 3 节完成测试，跳过本节。以下是从仓库直接运行的替代路径，先完成第 1 和第 2 节。原始 ST 会校验模型配对，但不会专门断言 4 层和 8 专家，请核对以下打印值。每步成功再进行下一步。
+
+```bash
+export HF_MODEL="$RL_ST_MODEL" TRAIN_DATA="$RL_ST_DATA/train.parquet"
+export ASCEND_RT_VISIBLE_DEVICES="$RL_ST_DEVICES"
+export EP=1 EDP_SHARD=1 CP=1 PCP=1 GLOBAL_PROMPTS=16 STEPS=4
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+python - <<'PY'
+import os
+from hyper_rl.config.deepseek_v41 import checkpoint_text
+for name in ("RL_ST_MODEL", "VLLM_MODEL"):
+    cfg = checkpoint_text(os.environ[name])
+    print(name, cfg.get("v41_model_mode"), cfg["num_hidden_layers"], cfg["n_routed_experts"])
+    assert (cfg["num_hidden_layers"], cfg["n_routed_experts"]) == (4, 8)
+    if name == "RL_ST_MODEL":
+        assert cfg.get("v41_model_mode") == "validation_crop"
+PY
+python -m pytest -q tests/ut/utils/resume_harness_checks.py
+python -m pytest --collect-only -q tests/st/checkpoint_resume.py
+```
+
+```bash
+RUN=examples/gsm8k/scripts/run_deepseek_v41_parallel.sh
+LOG_DIR="$RL_ST_RESULT_ROOT/preflight-$(date +%s)" PREFLIGHT_ONLY=1 MODE=train \
+  timeout -k 60s "${RL_ST_TIMEOUT}s" bash "$RUN" 8 1 8 1
+```
+
+```bash
+LOG_DIR="$RL_ST_RESULT_ROOT/reload-$(date +%s)" PREFLIGHT_ONLY=0 MODE=reload RELOAD_ATOL=0.01 \
+  timeout -k 60s "${RL_ST_TIMEOUT}s" bash "$RUN" 8 1 8 1
+```
+
+```bash
+set -o pipefail
+python -m pytest -s -q tests/st/checkpoint_resume.py 2>&1 | tee "$RL_ST_RESULT_ROOT/resume-$(date +%s).log"
+```
+
+## 6. 结果判读与排查
+
+先看 report.md 和 result.json，再查对应 phase 日志、phase-*.prepared.yaml（运行时实际配置）与 A、B、C、D 下的 rank_0.json 至 rank_7.json。EXITED 只表示作业退出。总状态 PASS 才表示本轮检查通过。FAIL 表示有明确差异或执行错误，INCONCLUSIVE 表示缺少证据，BLOCKED 表示环境阻塞。后三者都可能使 pytest 返回非零。
+
+- 资源预检失败时，核对环境变量、实际路径、模型 config.json 和设备编号。
+- 若报缺少模块或 wheel，确认执行 pytest 的 Python 与训练环境一致。不要替换为其他 HyperParallel 源码版本。
+- 若卡住或报 HCCL 错误，保留首个报错 Rank 和阶段日志，核对端口、卡占用及磁盘，避免全局 pkill。
+- 若 S0-S1、S1-S2、LR、RNG、DATA、policy 报错，保留原始证据。不要通过降低阈值或改总步数重跑来覆盖首次失败。
+- 若只完成 A 或 C，保留对应 step_2 原目录，不要把中间状态当作整体验收通过。
+
+### 6.1 检查报告与恢复来源
+
+在正式任务结束后执行。先在当前终端设置 run 为本次 Resume evidence 的绝对路径。正常完成应有 5 个提交目录、32 份 Rank 记录。报告中核对 recipe=deepseek_v41_flash 和 v41 的 mode=validation_crop、layers=4、experts=8。此处读取少量 JSON，便于快速定位缺失产物。文件存在不能替代数值和状态比较。
+
+```bash
+python - "$run" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+r = json.loads((root / "result.json").read_text())
+for key in ("status", "reason", "commit", "recipe", "v41", "checks"):
+    print(key, r.get(key))
+for group in ("errors", "missing"):
+    print(group, len(r.get(group, [])), r.get(group, [])[:10])
+for name, expected in {"A":[2,4], "B":[4], "C":[2], "D":[4]}.items():
+    job = root / name
+    missing = [i for i in range(8) if not (job / f"rank_{i}.json").is_file()]
+    print(name, r.get("jobs", {}).get(name, {}).get("status"), "missing ranks", missing)
+    for n in expected:
+        p = job / "checkpoints" / f"step_{n}" / "checkpoint_complete.json"
+        if not p.is_file():
+            print("Missing", p)
+            continue
+        marker = json.loads(p.read_text())
+        print(name, "expected", n, "saved", marker.get("step"), "world", marker.get("world_size"),
+              "fp32", marker.get("optimizer_fp32_main_params"))
+PY
+```
+
+### 6.2 按差异路径定位
+
+| 看到的证据 | 优先检查 |
+| --- | --- |
+| V4.1 mismatch 或 mode 错误 | HF 与 vLLM 是否来自同一次导出，层数、专家数、压缩参数和 Engram 布局是否对齐 |
+| 没有 prepared.yaml | 对应阶段开头的运行时准备、tokenizer、Engram 资源、符号链接权限和镜像依赖 |
+| S0-S1 | 保存前模型和序列化前运行状态与 DCP 解码结果的首次差异。记录 Rank、字段和源 step_2 |
+| S1-S2 | DCP 解码结果与实际恢复后状态的差异。检查主参数、Adam、Scheduler、RNG 和 Loader |
+| DATA、epoch | Step 3 应为原 Epoch 的最后一批，Step 4 为新 Epoch 首批。检查样本顺序、seed 和 DP Rank |
+| LR | 查看每次优化器更新前 lr 列表及调度后 after_lr，单看控制台最后一条 LR 不足以判断 |
+| rng、next_rng | 分开看恢复时与首次生成前的 RNG。F 组按相同阶段对照，不要求重建前后随机状态恒定 |
+| policy、served、publication | Step 3 请求与 Worker 应使用版本 2，更新后发布版本 3。缺少 Worker 版本属于证据不足 |
+| VALID.inactive | 参数未实际更新或 Adam 无有效动量，检查梯度及奖励。仅能加载文件不足以证明恢复 |
+| OOM、HCCL 超时 | 先定位最早失败的 Rank 和作业。后续通信错误可能是其他 Rank 退出所致 |
+
+功能通过要求 S0、S1、S2 的已持久化状态严格一致，恢复后有实际更新且必要证据齐全。本轮没有冻结 Rollout 输入，不证明最终 Loss、Reward 或模型参数与连续训练逐位相同。没有验证断电、异常进程回退、EP、双机、PPO 或异步模式。
+
+## 7. 打包本轮证据
+
+打包前确认 run 为本次结果目录。以下命令只收集报告、配置、日志和 Rank 摘要，不包含模型和 Checkpoint。对外分享前检查日志和配置中的路径、提示词及敏感信息。
+
+```bash
+test -n "$run" && test -f "$run/result.json" || { echo "Check run path"; exit 1; }
+(
+  cd "$run"
+  find . -maxdepth 2 -type f \( -name 'result.json' -o -name 'report.md' \
+    -o -name 'phase-*.yaml' -o -name 'phase-*.log' -o -name 'rank_*.json' \) \
+    -print0 | tar -czf ../"$(basename "$run")-evidence.tar.gz" --null -T -
+)
+echo "$run-evidence.tar.gz"
+```
+
+若尚未生成结果目录，请保留控制台日志、运行命令、Python 版本及 npu-smi info 输出。
+
+另外保留同一次检查、预检和 reload 的控制台日志。遇到失败时，优先提供 result.json、首个异常的 phase 日志、相应 Rank 摘要、模型的层数与专家数、镜像和依赖版本。若尚未进入正式作业，请提供对应步骤的控制台错误即可。不要回传模型权重、优化器文件或包含凭据的完整环境变量。
+
+**结论边界**　PASS 针对 4L8E、单机 DP8/EP1、当前训练配方和本轮证据。只验证恢复后的功能行为及持久化状态，不扩展至全量 Flash、EP8、双机、SIGKILL 故障恢复或训练精度一致性。

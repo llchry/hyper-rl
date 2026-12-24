@@ -122,6 +122,7 @@ torchrun --standalone --nproc_per_node=8 \
 | 示例 | 入口 |
 | :--- | :--- |
 | GSM8K | [数学训练](examples/gsm8k/README.zh.md) · [DeepSeek V4.1 单测与 8/16 设备训推验证](examples/gsm8k/README.zh.md#deepseek-v4-1-parallel) |
+| 断点续训 | [昇腾 A3 单机 8 卡 · DeepSeek V4.1 Flash 4L8E 测试指南](docs/checkpoint_resume_4l8e.zh.md) |
 | Search-R1 | [工具调用 Agent](docs/search_r1.zh.md) |
 | Python 代码 | [代码生成与评分](examples/code/README.zh.md) |
 | SWE-Smith | [仓库型 Agent](examples/swe_smith/README.zh.md) |
