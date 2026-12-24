@@ -156,7 +156,7 @@ bash tests/st/run_a3_4l8e_resume.sh check
 | HF 顶层 model_type | deepseek_v4 或 deepseek_v41 |
 | HF 顶层 architectures | 包含 DeepseekV41ForCausalLM |
 | HF 的 v41_model_mode | validation_crop，在存在 text_config 时检查其内部字段 |
-| 自检及入口收集 | 当前版本预期 37 passed，1 test collected |
+| 自检及入口收集 | 当前版本预期 44 passed，1 test collected |
 | 设备与数据 | 8 个可见训练设备，训练集至少 48 行，具备所需两列 |
 
 检查使用 PyArrow 读取元数据，不显示具体样本。若缺少 PyArrow，先在训练环境准备对应读表依赖。工具自检是合成证据检查，尚未训练模型。
@@ -178,6 +178,27 @@ bash tests/st/run_a3_4l8e_resume.sh reload
 此项实际占卡，请等它退出并释放资源后再跑下一项。特别适合首次使用单目录的场景。仓库的 _deepseek_v41_reload.py 会先生成一次，随后在不执行优化器更新的条件下发布同一 Actor，再生成一次。检查 Worker 版本从 0 到 1、非空响应掩码一致、贪心 Token 一致、有效位置的 LogProb 有限且绝对差不超过 0.01。预期日志有各 Rank 的 reload=0->1、mean_abs、max_abs，并以 completed reload 收尾。
 
 这里的 0.01 仅属于原权重重载探针。持久化状态恢复仍要求严格一致。若单目录在本环节出现权重名称、分片索引、Engram 或推理加载错误，先确认配套 vLLM 导出，保留日志，不要放宽阈值。
+
+#### reload 超差时的独立诊断
+
+保持同一套环境变量、模型目录和运行模式，确认上一次作业已释放 8 张卡后单独执行。
+
+```bash
+bash tests/st/run_a3_4l8e_resume.sh reload-diag
+```
+
+诊断使用同一固定提示词，连续生成六次，期间不做优化器更新。默认使用 colocated、sleep_level=1。额外调用会改变执行历史，因此诊断通过后仍需重新跑原始 reload，不能直接跳到 resume。
+
+| 对照 | 若超差，优先检查 |
+| --- | --- |
+| initial → repeat0、publish1 → repeat1 | 同版本重复推理的稳定性、批处理与调度 |
+| repeat0 → wake0 | 仅休眠唤醒，未发布权重，检查权重恢复及缓存 |
+| wake0 → publish1、initial → publish1 | 首次发布前后，检查 vLLM 初始导出与 Actor 的来源、加载精度和权重映射 |
+| repeat1 → publish2 | 同一 Actor 再次发布，检查重复传输、加载和唤醒路径 |
+
+每个 Rank 在断言前写入 `$RL_ST_RESULT_ROOT/reload-diag-<时间戳>-<PID>/reload-rank-<Rank>.json`。保留同名控制台 .log 和 8 份 JSON。outputs 记录各阶段版本、Token、Mask 和有效 LogProb。comparisons 中 over_atol 是有效位置从 0 开始的超差索引。Token 或 Mask 不一致时，先查生成分叉。若未收齐结果，检查控制台首个异常。
+
+任一对照失败均返回非零。若只有跨首次发布的对照超差，说明差异集中在初始加载与发布后的两条路径之间，仍需核对权重，不能据此认定 IPC 损坏。保留 0.01 阈值。
 
 ### 3.4 执行正式续训
 

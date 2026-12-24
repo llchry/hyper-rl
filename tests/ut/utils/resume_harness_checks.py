@@ -24,7 +24,21 @@ import yaml
 from examples.gsm8k.scripts.deepseek_v41_runtime import _configure_training, _prepare_models
 from tests.st import _launch, checkpoint_resume as suite
 from tests.st.checkpoint_resume import prepare_job
-from tests.st.resume_checks import Checks, expected_batch
+from tests.st.resume_checks import Checks, expected_batch, reload_comparison
+
+
+@pytest.mark.parametrize("change,error", [
+    ({}, None), ({"logprobs": [-0.15321]}, "atol"), ({"tokens": [[9]]}, "tokens"),
+    ({"version": 0}, "version"), ({"mask": [False]}, "mask"),
+    ({"logprobs": [float("nan")]}, "invalid_logprobs"), ({"logprobs": []}, "invalid_logprobs"),
+])
+def test_reload_comparison(change, error):
+    """The diagnostic must flag each independent failure even for matching greedy tokens."""
+    left = dict(version=0, tokens=[[7]], mask=[True], logprobs=[-0.1])
+    right = {**left, "version": 1, **change}
+    result = reload_comparison(left, right, (0, 1), 0.01)
+    assert result["errors"] == ([error] if error else [])
+    assert result["over_atol"] == ([0] if error == "atol" else [])
 
 
 def _job(name, rank):

@@ -13,8 +13,11 @@
 # limitations under the License.
 # ============================================================================
 """Explicit A3 probe for the initial native checkpoint and an unchanged Actor publication."""
+import json
 import logging
+import math
 import os
+from pathlib import Path
 import sys
 
 import torch
@@ -23,6 +26,53 @@ from hyper_rl.config.loader import load_config
 from hyper_rl.rollout.base import GenerationRequest, GenerationSettings
 from hyper_rl.trainer.build import build_resources
 from hyper_rl.trainer.distributed import run_synchronized
+from tests.st.resume_checks import reload_comparison
+
+
+def _diagnose(resources, request, before):
+    """Exercise level-1 wake and two unchanged publications without optimizer updates."""
+    engine = resources.rollout_engine
+    probes = {"initial": before, "repeat0": engine.generate(request)}
+    engine.prepare_for_training()
+    engine.prepare_for_rollout()
+    probes["wake0"] = engine.generate(request)
+    for version in (1, 2):
+        engine.prepare_for_training()
+        resources.residency.move(offload=False)
+        resources.publication.publish(version)
+        probes[f"publish{version}"] = engine.generate(request)
+        if version == 1:
+            probes["repeat1"] = engine.generate(request)
+
+    def report():
+        """Persist every comparison before raising a synchronized failure."""
+        rank = os.environ["RANK"]
+        atol = float(os.environ["RELOAD_ATOL"])
+        outputs = {}
+        for name, result in probes.items():
+            mask = result.response_mask
+            outputs[name] = dict(version=result.worker_policy_version, tokens=result.sequences.tolist(),
+                                 mask=mask.flatten().tolist(), logprobs=result.rollout_log_probs[mask].tolist())
+        comparisons = {}
+        for start, end, versions in (
+            ("initial", "repeat0", (0, 0)), ("repeat0", "wake0", (0, 0)),
+            ("wake0", "publish1", (0, 1)), ("initial", "publish1", (0, 1)),
+            ("publish1", "repeat1", (1, 1)), ("repeat1", "publish2", (1, 2)),
+        ):
+            pair = f"{start}->{end}"
+            row = reload_comparison(outputs[start], outputs[end], versions, atol)
+            comparisons[pair] = row
+            print(f"[reload-diag] rank={rank} {pair} max_abs={row['max_abs']} errors={row['errors']}", flush=True)
+        for output in outputs.values():
+            output["logprobs"] = [x if math.isfinite(x) else str(x) for x in output["logprobs"]]
+        path = Path(os.environ["LOG_DIR"]) / f"reload-rank-{rank}.json"
+        data = dict(rank=rank, atol=atol, outputs=outputs, comparisons=comparisons)
+        path.write_text(json.dumps(data, indent=2, allow_nan=False), encoding="utf-8")
+        failed = [name for name, row in comparisons.items() if row["errors"]]
+        if failed:
+            raise AssertionError(f"Reload controls failed: {failed}, see {path}")
+
+    run_synchronized("reload diagnostics", report)
 
 
 def main() -> None:
@@ -43,6 +93,10 @@ def main() -> None:
         resources.residency.release()
         resources.residency.move(offload=True)
         before = engine.generate(request)
+        if os.environ.get("RL_ST_RELOAD_DIAG") == "1":
+            _diagnose(resources, request, before)
+            resources.lifecycle.close()
+            return
         engine.prepare_for_training()
         resources.residency.move(offload=False)
         resources.publication.publish(1)

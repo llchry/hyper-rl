@@ -7,13 +7,13 @@ action=${1:-check}
 case "$action" in
   -h|--help)
     cat <<'HELP'
-Usage: bash tests/st/run_a3_4l8e_resume.sh check|preflight|reload|resume
+Usage: bash tests/st/run_a3_4l8e_resume.sh check|preflight|reload|reload-diag|resume
 Set absolute paths in RL_ST_MODEL, VLLM_MODEL, RL_ST_DATA and RL_ST_RESULT_ROOT.
 Run the four stages in order. See docs/checkpoint_resume_4l8e.zh.md.
 HELP
     exit 0 ;;
-  check|preflight|reload|resume) ;;
-  *) echo "Usage: bash $0 check|preflight|reload|resume" >&2; exit 2 ;;
+  check|preflight|reload|reload-diag|resume) ;;
+  *) echo "Usage: bash $0 check|preflight|reload|reload-diag|resume" >&2; exit 2 ;;
 esac
 commit=$(git rev-parse --verify HEAD)
 if [ ! -f tests/st/checkpoint_resume.py ]; then
@@ -146,10 +146,14 @@ if f.metadata.num_rows < 48 or not {"question", "answer"} <= set(f.schema_arrow.
     raise SystemExit("Need at least 48 rows with question and answer")
 PY
     ;;
-  preflight|reload)
+  preflight|reload|reload-diag)
     export LOG_DIR="$RL_ST_RESULT_ROOT/$action-$stamp"
     export PREFLIGHT_ONLY=1 MODE=train
-    if [ "$action" = reload ]; then
+    export RL_ST_RELOAD_DIAG=0
+    if [ "$action" = reload-diag ]; then
+      export RL_ST_RELOAD_DIAG=1
+    fi
+    if [ "$action" != preflight ]; then
       export PREFLIGHT_ONLY=0 MODE=reload RELOAD_ATOL=0.01
     fi
     timeout -k 60s "${RL_ST_TIMEOUT}s" bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1

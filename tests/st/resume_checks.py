@@ -18,7 +18,30 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import random
+
+
+def reload_comparison(left, right, versions, atol):
+    """Compare two masked outputs from the fixed greedy probe without accepting empty traces."""
+    errors = []
+    if (left["version"], right["version"]) != versions:
+        errors.append("version")
+    if left["tokens"] != right["tokens"]:
+        errors.append("tokens")
+    count = sum(left["mask"])
+    if not count or left["mask"] != right["mask"]:
+        errors.append("mask")
+    a, b = left["logprobs"], right["logprobs"]
+    delta = []
+    if len(a) != count or len(b) != count or not all(map(math.isfinite, a + b)):
+        errors.append("invalid_logprobs")
+    else:
+        delta = [abs(x - y) for x, y in zip(a, b)]
+        if any(d > atol for d in delta):
+            errors.append("atol")
+    return dict(errors=errors, max_abs=max(delta, default=None), abs_diff=delta,
+                over_atol=[i for i, d in enumerate(delta) if d > atol])
 
 
 def digest(value):
