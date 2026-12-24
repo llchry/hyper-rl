@@ -4,6 +4,7 @@
 
 这里提供完整模型在 GSM8K 上的 native 与 unified 训练对照，比较 reward、耗时和吞吐。验证算子或并行改动后逐 token 的 log-prob 是否一致，请使用[两步数值验收](../consistency/README.md)。
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="deepseek-v4-1-parallel"></a>
 
 ## DeepSeek V4.1 单机同步训推测试
@@ -184,14 +185,14 @@ Codex 配方保留已有的 50-step 文件名；实际运行步数由 `--train.m
 
 [数据准备脚本](scripts/prepare_50step_data.py)对两个文件分别初始化 `random.Random(42)`，无放回抽样，按抽取顺序写出。训练配置设置了 `data.shuffle: false`。先在仓库根目录设置示例和切分目录：
 
-~~~bash
+```bash
 example=examples/gsm8k
 export GSM8K_DATA=/absolute/path/to/gsm8k-6400-500
-~~~
+```
 
 已有切分文件时直接进入校验。首次准备数据时执行：
 
-~~~bash
+```bash
 source_data=/absolute/path/to/full-rl-format-gsm8k
 mkdir -p "$GSM8K_DATA"
 docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
@@ -199,19 +200,19 @@ docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
   -v "$GSM8K_DATA:/prepared" --entrypoint python \
   swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:v0.23.0.post1-code-agent-arm64 \
   /scripts/prepare_50step_data.py /source /prepared
-~~~
+```
 
 ### 校验训练集和验证集
 
 在宿主机执行以下命令。两个文件都显示 `OK` 即可按相同题目和顺序复现实验。
 
-~~~bash
+```bash
 (cd "$GSM8K_DATA" && sha256sum -c - <<'SHA256'
 c6042460fb5167bee9f972177c643ecb7f25c33333d77b852415d04cc0239670  train.parquet
 29e894be64353f5d4b2caa445be5b9e33d4e1dfd5c73a0bd337db247013ee29a  test.parquet
 SHA256
 )
-~~~
+```
 
 ### 启动八卡实验
 
@@ -219,14 +220,14 @@ SHA256
 
 在可用的八张 NPU 上依次执行。每组使用独立的新结果目录，每 5 步保存一次。按本次约 53 GiB/份的记录，每组为十份 checkpoint 预留约 540 GiB 及日志空间。启动脚本选择对应镜像并安装挂载仓库的 RL 运行时。unified 需要修补版 V4 wheel，可用仓库的[构建脚本](../../docker/build_v4_wheel.sh)生成。[镜像说明](../../docker/README.zh.md)
 
-~~~bash
+```bash
 export GSM8K_MODEL=/absolute/path/to/Qwen3-4B
 runs=/absolute/path/to/results
 GSM8K_RESULTS="$runs/native" "$example/scripts/run_qwen3_4b_8npu.sh" native
 
 export V4_WHEEL=/absolute/path/to/flash_attn_npu-0.5.0+hpbi1-cp312-cp312-linux_aarch64.whl
 GSM8K_RESULTS="$runs/unified" "$example/scripts/run_qwen3_4b_8npu.sh" unified
-~~~
+```
 
 离线运行时可设置 `EXTRA_WHEELS`，指向包含 `peft==0.21.2` 和 `accelerate==1.12.0` 两个 wheel 的目录。日志写入 `$GSM8K_RESULTS/train.log`，实际解析配置位于 `checkpoints/effective_config.json`。冒烟检查可在命令末尾加 `--train.max_steps=3`。
 
@@ -234,14 +235,14 @@ GSM8K_RESULTS="$runs/unified" "$example/scripts/run_qwen3_4b_8npu.sh" unified
 
 在已安装 Hyper-RL、vLLM-Ascend 0.30 及所需算子的容器内，从仓库根目录依次运行。完整 Qwen3-30B-A3B 使用训练 FSDP8/TP2/EP8，rollout DP8/TP2/EP16。两份配方均启用 decode 全图，每个 engine 最大并发 128。启动器在 `GSM8K_RESULTS` 下为每次运行创建单独目录。
 
-~~~bash
+```bash
 export GSM8K_MODEL=/models/Qwen3-30B-A3B
 export GSM8K_DATA=/data/gsm8k-6400-500
 export GSM8K_RESULTS=/results
 runner=examples/gsm8k/scripts/run_qwen3_moe_16npu.sh
 bash "$runner" native 50
 bash "$runner" unified 50
-~~~
+```
 
 短跑可将 `50` 改为 `2`。Native 默认关闭 R3；给 native 命令追加 `--train.router_replay.mode=R3` 即可验证路由回放。每次训练的 `train.log` 都记录 Actor 与 rollout 的采样 token 概率差，运行信息和设备采样分别写入 `run-info.txt` 和 `resources.log`。
 

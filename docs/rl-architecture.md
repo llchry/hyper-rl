@@ -11,6 +11,10 @@ Configuration is split into schema, resolve, limits, and validate; model replace
 Data contracts reside in `data/`, algorithms and roles in `algorithm/` and `workers/`, generation and weight publication in `rollout/`, and CPU asynchronous protocols in `async_runtime/`.
 
 Only native-vLLM and streaming full_gather remain, using IPC/HCCL according to deployment.
+For synchronous V4.1 GRPO, explicit `rollout.vllm.colocated_nodes=1` allows a single-device baseline.
+With `colocated_nodes=2` the training EP group spans both hosts at TP1. Each local rank zero manages its own
+loopback vLLM service. Packed weights are broadcast globally, IPC handles stay within one host, and both
+servers must agree on the version before generation resumes. See the [EP runbook](deepseek-v41-ep.md).
 The old consistency machinery, Hyper inference models, and direct_reshard have been removed. New checkpoints explicitly use schema 2 and are incompatible with historical snapshots.
 GRPO/PPO/GSPO, MoE, RM, Teacher, Agent, and both asynchronous modes retain their existing support matrices; directory migration does not expand support.
 

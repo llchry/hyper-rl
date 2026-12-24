@@ -19,6 +19,7 @@ import json
 import logging
 from pathlib import Path
 import random
+import socket
 from dataclasses import replace
 from typing import Any, Mapping, Optional
 import torch
@@ -129,6 +130,25 @@ def _validate_shared_vllm_metadata(
             f"Shared {deployment} rollout requires the same full physical NPU set on every rank: "
             f"mappings={device_mappings!r}"
         )
+
+def _validate_node_rollouts(metadata: list[Any], nodes: int) -> None:
+    """Verify contiguous torchrun ranks and one loopback service per physical host."""
+    local_size, remainder = divmod(len(metadata), nodes)
+    if remainder or not local_size:
+        raise ValueError("Invalid number of trainer ranks per rollout node")
+    hosts = set()
+    for start in range(0, len(metadata), local_size):
+        entries = metadata[start:start + local_size]
+        host = entries[0][0]
+        if not host or host in hosts or any(row[0] != host for row in entries):
+            raise ValueError("Expected one distinct host per contiguous torchrun rank block")
+        hosts.add(host)
+        if [row[1] for row in entries] != list(range(local_size)):
+            raise ValueError("LOCAL_RANK must follow torchrun order on each node")
+        _validate_shared_vllm_metadata([row[2] for row in entries], "colocated", local_size, local_size)
+    if len({row[2][1:3] for row in metadata}) != 1:
+        raise ValueError("Node-local vLLM endpoints must use the same loopback address and port")
+
 
 class _TrainerBuilder:
     """Assemble selected resources once; loops retain only the resources they use."""
@@ -244,6 +264,12 @@ class _TrainerBuilder:
             device_mapping,
         )
         metadata: list[Any] = [None] * world_size
+        nodes = vllm_config.get("colocated_nodes", 1)
+        if nodes > 1:
+            local = (socket.gethostname(), int(os.environ["LOCAL_RANK"]), local_metadata)
+            dist.all_gather_object(metadata, local)
+            _validate_node_rollouts(metadata, nodes)
+            return
         dist.all_gather_object(metadata, local_metadata)
         expected_devices = (
             world_size
