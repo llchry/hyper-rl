@@ -25,7 +25,7 @@ import uuid
 import pytest
 import yaml
 
-from hyper_rl.config.deepseek_v41 import checkpoint_text, validate_deepseek_v41_parallel
+from hyper_rl.config.deepseek_v41 import checkpoint_text, configure_engram_plan, validate_deepseek_v41_parallel
 from tests.common.mark_utils import arg_mark
 from tests.st import st_runtime as runtime
 from tests.st.resume_checks import Checks, digest
@@ -95,6 +95,7 @@ def _flash_assets(model, report):
                          identity=text.get("_name_or_path") or model.name,
                          runtime=os.getenv("DEEPSEEK_V41_RUNTIME") or ("native" if mode == "full" else "compat"),
                          layers=text["num_hidden_layers"], experts=text["n_routed_experts"],
+                         engram_layers=text.get("engram_layer_ids"),
                          rollout=str(rollout), hf_config=digest(text), rollout_config=digest(checkpoint_text(rollout)))
     if os.getenv("RL_ST_ORIGINAL_4L8E_HF"):
         report["v41"].update(declared=False, original_hf=os.environ["RL_ST_ORIGINAL_4L8E_HF"],
@@ -180,6 +181,8 @@ def _run(output, report, checks):
         while master_port == rollout_port:
             master_port = runtime.available_port()
         config = prepare_job(job, rollout_port, *paths, rollout_model=rollout_path)
+        if rollout:
+            configure_engram_plan(config["train"], checkpoint_text(model))
         (output / f"phase-{phase}.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
         name = f"resume-{output.name[-10:]}-{phase}"
         args = runtime.command(case, model, data, output, image, devices, phase, name,

@@ -21,6 +21,7 @@ import random
 import pytest
 import yaml
 
+from examples.gsm8k.scripts.deepseek_v41_runtime import _configure_training, _prepare_models
 from tests.st import _launch, checkpoint_resume as suite
 from tests.st.checkpoint_resume import prepare_job
 from tests.st.resume_checks import Checks, expected_batch
@@ -253,6 +254,41 @@ def test_4l8e_protects_mode_and_layout(tmp_path, monkeypatch):
         suite.resolve_4l8e_hf(hf, vm, tmp_path, allow_legacy=True)
     with pytest.raises(ValueError, match="Keep results outside"):
         suite.resolve_4l8e_hf(hf, vm, hf, allow_legacy=True)
+
+
+@pytest.mark.parametrize("layers,heads,accepted", [
+    ([], None, True), ([], 4, False), ([1], None, False), ([1], 4, False), ([1], 8, True),
+])
+def test_engram_runtime_contract(tmp_path, monkeypatch, layers, heads, accepted):
+    """Empty Flash tables may omit head metadata. Present but inconsistent values must fail."""
+    hf, vm = _exports(tmp_path, monkeypatch, "validation_crop")
+    for key in ("ENGRAM_ASSETS", "EP", "EDP_SHARD", "ASCEND_RT_VISIBLE_DEVICES", "LOCAL_RANK"):
+        monkeypatch.delenv(key, raising=False)
+    for path in (hf, vm):
+        config = json.loads((path / "config.json").read_text())
+        text = config.get("text_config", config)
+        text.update(n_routed_experts=8, num_experts_per_tok=6)
+        if path == hf:
+            text["v41_engram_layer_ids"] = layers
+        else:
+            text.update(engram_layer_ids=layers, engram_n_heads=8)
+        (path / "config.json").write_text(json.dumps(config))
+    metadata = {"layer_ids": layers}
+    if heads is not None:
+        metadata["num_heads"] = heads
+    (hf / "engram_assets.json").write_text(json.dumps(metadata))
+    config = prepare_job("A", 18501, hf, tmp_path, tmp_path, vm)
+    _configure_training(config, hf, suite.checkpoint_text(hf))
+    rules = config["train"]["plan_overrides"]
+    assert any(rule["match"] == "model.layers.*.engram" for rule in rules) == bool(layers), rules
+    work = tmp_path / "runtime"
+    work.mkdir()
+    if accepted:
+        _prepare_models(work, hf, vm, crop=True)
+        assert suite.checkpoint_text(work / "rollout")["engram_layer_ids"] == layers
+    else:
+        with pytest.raises(ValueError, match="engram_n_heads does not match"):
+            _prepare_models(work, hf, vm, crop=True)
 
 
 def test_crop_is_explicit(tmp_path, monkeypatch):

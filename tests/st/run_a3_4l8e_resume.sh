@@ -86,7 +86,8 @@ for path in (hf, vm):
     cfg = checkpoint_text(path)
     dims = (cfg["num_hidden_layers"], cfg["n_routed_experts"])
     print(path, "layers/experts", dims, "top_k", cfg["num_experts_per_tok"],
-          "mode", cfg.get("v41_model_mode", "undeclared"))
+          "mode", cfg.get("v41_model_mode", "undeclared"),
+          "engram_layers", cfg.get("engram_layer_ids", "undeclared"))
     require(dims == (4, 8), f"Expected 4L8E in {path}")
     require(1 <= cfg["num_experts_per_tok"] <= 8, "Invalid routed top-k")
     require((path/"tokenizer.json").is_file(), f"Missing tokenizer.json in {path}")
@@ -110,6 +111,10 @@ if not assets.is_file():
     require(all(k in spec for k in ("v41_engram_bucket_base", "v41_engram_table_pad_multiple")),
             "Provide matching Engram assets or the two crop layout fields in the vLLM config")
 print("Engram:", assets if assets.is_file() else "derive from vLLM config")
+if assets.is_file():
+    tables = json.loads(assets.read_text())
+    print("Engram assets: layer_ids", tables.get("layer_ids", "undeclared"),
+          "num_heads", tables.get("num_heads", "undeclared"))
 for split in ("train", "test"):
     require((data/f"{split}.parquet").is_file(), f"Missing {split}.parquet")
 validate_deepseek_v41_parallel(prepare_job("A", 18501, hf, data, root, vm), str(hf))

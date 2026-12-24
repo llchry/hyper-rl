@@ -28,8 +28,7 @@ try:
 except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib
 
-from examples.gsm8k.scripts import deepseek_v41_compat
-from hyper_rl.config.deepseek_v41 import checkpoint_text, validate_deepseek_v41_parallel
+from hyper_rl.config.deepseek_v41 import checkpoint_text, configure_engram_plan, validate_deepseek_v41_parallel
 from hyper_rl.config.loader import load_config
 
 
@@ -73,10 +72,14 @@ def _prepare_models(root: Path, hf: Path, rollout: Path, *, crop: bool) -> None:
         config = json.loads(config_path.read_text(encoding="utf-8"))
         text = config.get("text_config", config)
         for key in ("layer_ids", "num_embeddings", "num_heads", "head_dim"):
+            # Compact Flash exports retain a model-level head count but have no per-table metadata.
+            if key == "num_heads" and metadata.get("layer_ids") == [] and key not in metadata:
+                continue
             field = "engram_n_heads" if key == "num_heads" else "engram_" + key
             expected = text.get("v41_" + field, text.get(field))
             if expected is not None and metadata.get(key) != expected:
-                raise ValueError(f"Engram {field} does not match {path}")
+                raise ValueError(f"Engram {field} does not match {path}: "
+                                 f"config={expected!r}, assets[{key}]={metadata.get(key)!r}")
         text["v41_engram_assets_path"] = str(assets)
         config_path.write_text(json.dumps(config))
 
@@ -108,6 +111,7 @@ def _configure_training(cfg: dict, hf: Path, text: dict) -> None:
     ep = int(os.environ.get("EP") or default_ep)
     mesh.update(ep=ep, edp_shard=int(os.environ.get("EDP_SHARD") or (world // ep if ep > 1 else 1)))
     validate_deepseek_v41_parallel(cfg, str(hf), environment=os.environ)
+    configure_engram_plan(train, text)
     # Let Hyper-Parallel shard aligned vocabularies and gather logits (loss_parallel=false).
     if mesh["tp"] > 1 and text["vocab_size"] % mesh["tp"] == 0:
         plan = train["plan_overrides"]
@@ -140,6 +144,8 @@ def prepare(work: Path, cfg: dict) -> None:
           f"ep={mesh['ep']} edp_shard={mesh['edp_shard']} runtime={runtime}")
     _plugin_metadata(work, Path(__file__).resolve().parents[3])
     if runtime == "compat":
+        # Load the Torch-dependent image patches only for compatibility mode.
+        from examples.gsm8k.scripts import deepseek_v41_compat  # pylint: disable=import-outside-toplevel
         deepseek_v41_compat.stage_compat(work, _view)
     _prepare_models(work, hf, rollout, crop=crop)
     model.update(weights_path=str(work / "hf"), tokenizer_path=str(work / "hf"))

@@ -43,6 +43,13 @@ def checkpoint_text(path: str | Path) -> dict[str, Any]:
     return text
 
 
+def configure_engram_plan(train: dict, text: Mapping[str, Any]) -> None:
+    """Omit the Tiny recipe's Engram rule only for an explicitly empty layer selection."""
+    if text.get("engram_layer_ids") == [] and "plan_overrides" in train:
+        train["plan_overrides"] = [rule for rule in train["plan_overrides"]
+                                   if rule.get("match") != "model.layers.*.engram"]
+
+
 def engram_config(vllm: Mapping[str, Any]) -> dict[str, Any]:
     """Use the same Engram shard layout for preflight and native vLLM."""
     pcp = vllm.get("context_parallel_size", 1)

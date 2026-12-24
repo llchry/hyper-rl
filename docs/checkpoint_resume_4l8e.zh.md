@@ -61,7 +61,7 @@ find /models -maxdepth 4 -name config.json -print
 
 | 现有文件 | 如何指定 |
 | --- | --- |
-| 同一导出下有 hf/ 和 vllm/ 两个子目录 | RL_ST_MODEL 指向 hf，VLLM_MODEL 指向 vllm，两者必须来自同一份 4L8E 策略 |
+| 同一导出下有 actor/ 或 hf/ 和 vllm/ 两个子目录 | RL_ST_MODEL 指向 actor 或 hf，VLLM_MODEL 指向 vllm，两者必须来自同一份 4L8E 策略 |
 | 只有一套文件，训练和推理都支持其格式 | 两个变量可以先指向同一路径，再执行 preflight 和 reload 确认 |
 | 只有训练导出，推理需要不同命名、索引或嵌套配置 | 需要与训练权重配套的推理导出。直接复制目录或重命名不能转换格式 |
 
@@ -69,14 +69,13 @@ find /models -maxdepth 4 -name config.json -print
 
 ### 2.2 设置路径
 
-以下选用单目录方案。请修改模型、数据、结果三个绝对路径。若有两份导出，按注释修改第二个变量。数据目录需要 train.parquet 和 test.parquet，训练集至少 48 条可用记录，列名为 question 和 answer。
+以下优先使用 EP 测试导出的 actor 和 vllm 两份目录。请修改模型、数据、结果三个绝对路径。数据目录需要 train.parquet 和 test.parquet，训练集至少 48 条可用记录，列名为 question 和 answer。
 
 ```bash
-export RL_ST_MODEL=/models/DeepSeek-V4.1-Flash-4L8E
-export VLLM_MODEL="$RL_ST_MODEL"
-# 分离导出时替换上面两行，例如
-# export RL_ST_MODEL=/models/DeepSeek-V4.1-Flash-4L8E/hf
-# export VLLM_MODEL=/models/DeepSeek-V4.1-Flash-4L8E/vllm
+MODEL_ROOT=/models/DeepSeek-V4.1-Flash-4L8E
+export RL_ST_MODEL="$MODEL_ROOT/actor"
+export VLLM_MODEL="$MODEL_ROOT/vllm"
+unset RL_ST_ALLOW_LEGACY_4L8E
 export RL_ST_DATA=/data/gsm8k
 export RL_ST_RESULT_ROOT=/output/hyper-rl-4l8e-resume
 export RL_ST_DEVICES=0,1,2,3,4,5,6,7
@@ -129,6 +128,17 @@ bash tests/st/run_a3_4l8e_resume.sh check
 若缺少 Engram 所需的桶和对齐参数，请使用同一导出的 ENGRAM_ASSETS 文件。compat 仅控制镜像适配。
 这个选项不转换参数格式，仍需以 reload 验证真实加载和发布。恢复正常导出后执行 `unset RL_ST_ALLOW_LEGACY_4L8E`。
 
+### 2.4 复用 EP 测试的无 Engram 减层模型
+
+优先使用 actor/config.json 已标记 validation_crop 的训练目录。推理端显示 mode undeclared 可以正常配对。
+若原始 crop.json 记录 engram=false，且两端 engram_layers 和 actor/engram_assets.json 的 layer_ids 都是空列表，
+本轮没有 Engram 层。日志中的 top_k=6 指 MoE 路由，不能用它判断 Engram 是否启用。
+
+保留 actor/engram_assets.json，执行 `unset ENGRAM_ASSETS` 后使用配套资源。不要改写原始文件或把头数设为 0。
+当资源中 layer_ids 明确为空且没有 num_heads 时，允许推理配置保留默认头数。明确存在但不一致的头数仍然报错。
+空层配置会移除训练模板中的 Engram 规则并省略 vLLM 的 --engram-config。该场景验证一般续训能力，不能证明含 Engram 层的模型通过。
+若配置包含实际层号或元数据冲突，请核对同一轮导出的训练端、推理端与资源文件，先不要继续训练。
+
 ## 3. 使用配套脚本分步验证
 
 ### 3.1 先做静态检查和自检
@@ -146,7 +156,7 @@ bash tests/st/run_a3_4l8e_resume.sh check
 | HF 顶层 model_type | deepseek_v4 或 deepseek_v41 |
 | HF 顶层 architectures | 包含 DeepseekV41ForCausalLM |
 | HF 的 v41_model_mode | validation_crop，在存在 text_config 时检查其内部字段 |
-| 自检及入口收集 | 当前版本预期 32 passed，1 test collected |
+| 自检及入口收集 | 当前版本预期 37 passed，1 test collected |
 | 设备与数据 | 8 个可见训练设备，训练集至少 48 行，具备所需两列 |
 
 检查使用 PyArrow 读取元数据，不显示具体样本。若缺少 PyArrow，先在训练环境准备对应读表依赖。工具自检是合成证据检查，尚未训练模型。
