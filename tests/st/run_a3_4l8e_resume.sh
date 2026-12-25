@@ -130,7 +130,8 @@ case "$action" in
     npu-smi info
     df -h "$RL_ST_RESULT_ROOT" /dev/shm
     free -h
-    python -m pytest -q tests/ut/utils/resume_harness_checks.py
+    python -m pytest -q tests/ut/utils/resume_harness_checks.py tests/ut/utils/test_resume_diagnostics.py
+    python -m tests.st._resume_loader_rng
     python -m pytest -q --collect-only tests/st/checkpoint_resume.py
     python - <<'PY'
 import os

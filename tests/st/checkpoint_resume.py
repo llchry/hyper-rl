@@ -210,6 +210,14 @@ def _run(output, report, checks):
             path = directory / f"rank_{rank}.json"
             if path.exists():
                 records[rank] = json.loads(path.read_text(encoding="utf-8"))
+        details["diagnostics"] = {
+            rank: dict(
+                cpu_changes=[(event["step"], event["event"]) for event in rec.get("cpu_trace", [])
+                             if event["changed"]],
+                adam=[item["status"] for item in rec.get("adam", [])],
+                fp32={key: value for key, value in rec.get("fp32", {}).items() if key != "bindings"},
+            ) for rank, rec in records.items()
+        }
         jobs[job] = records
         checks.job(job, records)
         rows = [row for record in records.values() for row in record.get("steps", [])]

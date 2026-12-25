@@ -111,6 +111,42 @@ class Checks:
         elif expected != actual:
             self.errors.append(path)
 
+    def diagnostics(self, path, record):
+        """Keep attribution separate from the strict cross-job state checks."""
+        events = [item["event"] for item in record.get("cpu_trace", [])]
+        required = ["begin.after", "iter.before", "iter.after", "next.before", "next.after", "generate.before"]
+        if record["job"] in ("B", "D"):
+            required[1:1] = ["publish.before", "publish.after"]
+        if (events[:len(required)] != required
+                or events.count("generate.before") != len(record["steps"])
+                or events.count("iter.before") != events.count("iter.after")):
+            self.missing.append(path + ".RNG.trace")
+        updates = record.get("adam", [])
+        if not updates or len(updates) != sum(len(row["lr"]) for row in record["steps"]):
+            self.missing.append(path + ".Adam.observations")
+        for index, update in enumerate(updates):
+            status = update["status"]
+            if status == "zero_moment":
+                # A shard can legitimately have no active gradients. Require a witness across ranks.
+                continue
+            if status == "unknown":
+                self.missing.append(f"{path}.Adam.{index}.{status}")
+            elif status != "advanced":
+                self.errors.append(f"{path}.Adam.{index}.{status}")
+        layout = record.get("fp32")
+        if not layout:
+            self.missing.append(path + ".FP32.layout")
+            return
+        if layout["invalid"] or layout["unresolved"] or layout["extra"]:
+            self.missing.append(path + ".FP32.mapping")
+        if layout["independent"] > layout["exported"]:
+            self.errors.append(path + ".FP32.missing_export")
+        if any(not item["matches"] for item in layout["bindings"].values()):
+            self.errors.append(path + ".FP32.export_mismatch")
+        if not layout["independent"]:
+            kind = "native_only" if layout["native_only"] else "unconfirmed"
+            self.missing.append(path + ".FP32." + kind)
+
     def job(self, name, ranks):
         """Enforce evidence completeness, non-trivial training and expected DP ownership."""
         steps = {"A": [1, 2, 3, 4], "B": [3, 4], "C": [1, 2], "D": [3, 4]}[name]
@@ -131,6 +167,7 @@ class Checks:
                 self.equal(path + ".steps", steps, [row["step"] for row in record["steps"]])
                 self.equal(path + ".saves", [i for i in steps if i % 2 == 0], record["saves"])
                 owners.append(record["dp"])
+                self.diagnostics(path, record)
                 for row in record["steps"]:
                     self.step(path, row, record["dp"])
                 if name in ("B", "D"):
@@ -183,6 +220,8 @@ class Checks:
                     if not left["S0"].get(key):
                         self.missing.append(path + "." + key)
                 optimizer = left["S0"]["optimizer"]
+                if left.get("fp32") and right.get("fp32"):
+                    self.equal(path + ".FP32.layout", left["fp32"], right["fp32"])
                 for field in ("fp32_from_fp16_params", "exp_avg", "exp_avg_sq", "step"):
                     if not _has_field(optimizer, field):
                         self.missing.append(path + ".optimizer." + field)

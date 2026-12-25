@@ -28,6 +28,7 @@ import torch.distributed as dist
 
 from hyper_rl.trainer import checkpoint as backend
 from hyper_rl.trainer.sync import SyncTrainer
+from tests.st._resume_diagnostics import adam_progress, adam_snapshot, fp32_layout, rng_event, trace_loader
 from tests.st.resume_checks import digest
 
 
@@ -91,21 +92,6 @@ def _lr(trainer):
     return [float(group["lr"]) for group in trainer.actor.optimizer.param_groups]
 
 
-def _adam(trainer):
-    """Inspect already initialized state only, without creating missing moment buffers."""
-    steps = []
-    nonzero = False
-    for optimizer in trainer.actor.optimizer.chained_optimizers:
-        for state in optimizer.state.values():
-            if "exp_avg" in state and "exp_avg_sq" in state and "step" in state:
-                step = state["step"]
-                steps.append(int(getattr(step, "_local_tensor", step)))
-                moment = state["exp_avg"]
-                if not nonzero:
-                    nonzero = bool(getattr(moment, "_local_tensor", moment).detach().ne(0).any().item())
-    return max(steps, default=0), nonzero
-
-
 def _install(stack, trainer, record):
     """Use the existing serialization and decode calls as the S0 and S1 observation points."""
     manager = trainer.checkpoints
@@ -122,7 +108,13 @@ def _install(stack, trainer, record):
     initial_rng = _describe(_rng(trainer))
     initial_model = digest(_model(trainer))
     initial_lr = _lr(trainer)
-    start_adam = 0
+    record.update(cpu_trace=[], adam=[], adam_advanced=False)
+
+    def mark(name):
+        rng_event(record["cpu_trace"], name, state.global_step,
+                  lambda: _describe(torch.get_rng_state())["sha256"])
+
+    stack.enter_context(trace_loader(trainer.train_dataloader, mark))
 
     def save(data, **kwargs):
         if state.global_step == 2 and "model" in data:
@@ -137,6 +129,7 @@ def _install(stack, trainer, record):
         if state.global_step == 2:
             before = _describe(_rng(trainer))
             record["S0"].update(_runtime(trainer, data))
+            record["fp32"] = fp32_layout(actor, data["optimizer"], _describe)
             record["probe_neutral"] &= before == _describe(_rng(trainer))
         return pickle.dumps(data)
 
@@ -150,17 +143,19 @@ def _install(stack, trainer, record):
         return result
 
     def begin(current):
-        nonlocal initial_model, initial_lr, start_adam
+        nonlocal initial_model, initial_lr
         original_begin(current)
+        mark("begin.after")
         if manager.load_path:
             rng = _rng(trainer)
-            restored = _runtime(trainer, dict(rng, optimizer=manager._optimizer_state_dict(),
+            exported = manager._optimizer_state_dict()
+            record["fp32"] = fp32_layout(actor, exported, _describe)
+            restored = _runtime(trainer, dict(rng, optimizer=exported,
                                               scheduler=actor.lr_scheduler.state_dict()))
             restored.update(model=_model(trainer), progress=_progress(current))
             record["S2"] = restored
             initial_model = digest(restored["model"])
             initial_lr = _lr(trainer)
-            start_adam = _adam(trainer)[0]
             record["probe_neutral"] &= _describe(rng) == _describe(_rng(trainer))
 
     def next_batch(iterator):
@@ -169,17 +164,23 @@ def _install(stack, trainer, record):
             before = _describe(_rng(trainer))
             record["S2"]["dataloader"] = _describe(trainer.train_dataloader.state_dict())
             record["probe_neutral"] &= before == _describe(_rng(trainer))
-        return original_next(iterator)
+        mark("next.before")
+        result = original_next(iterator)
+        mark("next.after")
+        return result
 
     def publish(snapshot):
         if manager.load_path and not record["steps"] and snapshot.version == 2:
             same = snapshot.payload is actor.actor_model and digest(_model(trainer)) == initial_model
+            mark("publish.before")
             result = original_publish(snapshot)
+            mark("publish.after")
             record["publication"] = [snapshot.version, same]
             return result
         return original_publish(snapshot)
 
     def generate(prompt_records, policy_version):
+        mark("generate.before")
         rng = _rng(trainer)
         row.update(owner=bool(engine.is_request_owner), requested=policy_version,
                    admitted=engine.policy_version, rng=_describe(rng),
@@ -200,7 +201,14 @@ def _install(stack, trainer, record):
 
     def optimizer_step():
         row["lr"].append(_lr(trainer))
-        return original_opt()
+        before = adam_snapshot(actor.optimizer, False)
+        result = original_opt()
+        after = adam_snapshot(actor.optimizer, True)
+        status = adam_progress(before, after, fresh=not manager.load_path and not record["adam"])
+        record["adam"].append(dict(step=state.global_step + 1, before=before, after=after, status=status))
+        if state.global_step == (2 if manager.load_path else 1):
+            record["adam_advanced"] |= status == "advanced"
+        return result
 
     def train_step(batch):
         row.clear()
@@ -214,8 +222,6 @@ def _install(stack, trainer, record):
         if step == (3 if manager.load_path else 2):
             record["updated"] = digest(_model(trainer)) != initial_model
             record["rng_used"] = initial_rng != _describe(_rng(trainer))
-            count, nonzero = _adam(trainer)
-            record["adam_advanced"] = count > start_adam and nonzero
         if step % 2 == 0:
             directory = manager.directory(step)
             marker = json.loads((directory / "checkpoint_complete.json").read_text())

@@ -49,7 +49,13 @@ def _job(name, rank):
                  progress={"global_step": 2}, next_rng=[4, 5])
     record = dict(job=name, rank=rank, dp=rank, max_steps=4, closed=True, hardware="fixture",
                   versions={"test": "1"}, updated=True, rng_used=True, lr_changed=True, probe_neutral=True,
-                  adam_advanced=True, steps=[], saves=[])
+                  adam_advanced=True, steps=[], saves=[],
+                  fp32=dict(independent=1, exported=1, native_only=False, invalid=[], unresolved=[], extra=[],
+                            bindings={"weight": {"matches": True}}))
+    publish = ["publish.before", "publish.after"] if name in ("B", "D") else []
+    events = ["begin.after", *publish, "iter.before", "iter.after", "next.before", "next.after", "generate.before"]
+    events.extend(["generate.before"] * ({"A": 3}.get(name, 1)))
+    record["cpu_trace"] = [dict(event=event, changed=False, step=0) for event in events]
     if name in ("B", "D"):
         record.update(S1=deepcopy(state), S2=deepcopy(state), publication=[2, True])
     else:
@@ -64,6 +70,7 @@ def _job(name, rank):
                                     served=[i - 1], published=i))
         if i % 2 == 0:
             record["saves"].append(i)
+    record["adam"] = [dict(status="advanced") for _ in record["steps"]]
     return record
 
 

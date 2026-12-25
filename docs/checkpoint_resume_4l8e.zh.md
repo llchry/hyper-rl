@@ -156,7 +156,7 @@ bash tests/st/run_a3_4l8e_resume.sh check
 | HF 顶层 model_type | deepseek_v4 或 deepseek_v41 |
 | HF 顶层 architectures | 包含 DeepseekV41ForCausalLM |
 | HF 的 v41_model_mode | validation_crop，在存在 text_config 时检查其内部字段 |
-| 自检及入口收集 | 当前版本预期 44 passed，1 test collected |
+| 自检及入口收集 | 当前版本预期 58 passed，1 test collected |
 | 设备与数据 | 8 个可见训练设备，训练集至少 48 行，具备所需两列 |
 
 检查使用 PyArrow 读取元数据，不显示具体样本。若缺少 PyArrow，先在训练环境准备对应读表依赖。工具自检是合成证据检查，尚未训练模型。
@@ -199,6 +199,26 @@ bash tests/st/run_a3_4l8e_resume.sh reload-diag
 每个 Rank 在断言前写入 `$RL_ST_RESULT_ROOT/reload-diag-<时间戳>-<PID>/reload-rank-<Rank>.json`。保留同名控制台 .log 和 8 份 JSON。outputs 记录各阶段版本、Token、Mask 和有效 LogProb。comparisons 中 over_atol 是有效位置从 0 开始的超差索引。Token 或 Mask 不一致时，先查生成分叉。若未收齐结果，检查控制台首个异常。
 
 任一对照失败均返回非零。若只有跨首次发布的对照超差，说明差异集中在初始加载与发布后的两条路径之间，仍需核对权重，不能据此认定 IPC 损坏。保留 0.01 阈值。
+
+#### 三项专项检查
+
+check 会先运行独立的 CPU 对照，使用实际 StatefulDataLoader、48 个样本索引、逻辑 DP Rank 0、每批 2 条和 num_workers=0。无需启动分布式训练也可单独运行：
+
+```bash
+python -m tests.st._resume_loader_rng
+```
+
+查看两行 `[loader-rng]`。默认路径若 iter_changed=true、tails_equal=false，而独立 generator 对照为 false、true，说明新建迭代器足以造成全局 CPU RNG 偏移。两组均检查 Step 3 和跨 Epoch 的 Step 4 样本。此对照只在临时 Loader 上改变 generator，正式训练保留原路径。若结果不同，保留两行原始输出，继续查看实机轨迹。
+
+已有同一套 4L8E 环境时，运行第 3.1 节 check 和第 3.4 节 resume 即可采集本轮专项证据。之前的 reload 结论独立保留。外层可能仍然返回非零，先保留本次输出，不要覆盖旧结果。
+
+| 用例 | 每个作业 rank_*.json 的证据 | 判断 |
+| --- | --- | --- |
+| RNG 定位 | cpu_trace 按顺序记录 begin 后、恢复发布前后、iter 前后、取批前后、生成前的 CPU 状态摘要 | step 为当时已完成的步数。changed 相对上一次采集。只有相邻前后记录才能定位具体调用，跨事件变化需进一步排查 |
+| Adam 推进 | adam 中每次更新的 before、after、status | counts 键为优化器序号、参数组序号，可附参数序号。检查每次推进 1、动量存在和非零。unknown 为缺证，counter_mismatch 为错误 |
+| FP32 布局 | fp32 中的 model_dtypes、optimizer_dtypes、direct、independent、exported、bindings | native_only 表示原生 FP32 直接更新，独立副本未覆盖。存在独立主参数时检查其存储、映射和实际导出内容。缺失或变化判失败，空映射不能通过 |
+
+result.json 的 jobs 下各阶段都有 diagnostics，按 Rank 汇总 CPU 状态变化位置、Adam 结果和 FP32 布局。详查时使用原始 Rank 文件。S0、S1、S2 和同阶段 RNG 仍严格比较。
 
 ### 3.4 执行正式续训
 
@@ -263,7 +283,8 @@ for name in ("RL_ST_MODEL", "VLLM_MODEL"):
     if name == "RL_ST_MODEL":
         assert cfg.get("v41_model_mode") == "validation_crop"
 PY
-python -m pytest -q tests/ut/utils/resume_harness_checks.py
+python -m pytest -q tests/ut/utils/resume_harness_checks.py tests/ut/utils/test_resume_diagnostics.py
+python -m tests.st._resume_loader_rng
 python -m pytest --collect-only -q tests/st/checkpoint_resume.py
 ```
 
