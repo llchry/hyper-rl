@@ -113,7 +113,8 @@ class Checks:
 
     def diagnostics(self, path, record):
         """Keep attribution separate from the strict cross-job state checks."""
-        events = [item["event"] for item in record.get("cpu_trace", [])]
+        trace = record.get("cpu_trace", [])
+        events = [item["event"] for item in trace]
         required = ["begin.after", "iter.before", "iter.after", "next.before", "next.after", "generate.before"]
         if record["job"] in ("B", "D"):
             required[1:1] = ["publish.before", "publish.after"]
@@ -121,6 +122,18 @@ class Checks:
                 or events.count("generate.before") != len(record["steps"])
                 or events.count("iter.before") != events.count("iter.after")):
             self.missing.append(path + ".RNG.trace")
+        starts = [i for i, event in enumerate(events) if event == "iter.before"]
+        expected = {"A": [0, 3], "B": [2, 3], "C": [0], "D": [2, 3]}[record["job"]]
+        if [trace[i].get("step") for i in starts] != expected:
+            self.missing.append(path + ".RNG.iterator_coverage")
+        for i in starts:
+            label = f"{path}.RNG.iterator_{i}"
+            if (i + 1 >= len(trace) or events[i + 1] != "iter.after"
+                    or trace[i].get("step") != trace[i + 1].get("step")
+                    or not trace[i].get("sha256") or not trace[i + 1].get("sha256")):
+                self.missing.append(label)
+                continue
+            self.equal(label, trace[i]["sha256"], trace[i + 1]["sha256"])
         updates = record.get("adam", [])
         if not updates or len(updates) != sum(len(row["lr"]) for row in record["steps"]):
             self.missing.append(path + ".Adam.observations")

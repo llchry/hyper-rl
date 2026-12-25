@@ -167,7 +167,9 @@ class _DistributedPromptSampler:
         self.world_size = world_size
         self.seed = seed
         self.shuffle = shuffle
-        self.epoch = 0
+        # StatefulDataLoader draws a base seed even with no workers. Keep that draw off the training RNG.
+        self.loader_generator = torch.Generator(device="cpu")
+        self.set_epoch(0)
 
     def __iter__(self) -> Iterator[int]:
         """Yield this rank's deterministic, equally sized index shard."""
@@ -182,8 +184,9 @@ class _DistributedPromptSampler:
         return self.dataset_size // self.world_size
 
     def set_epoch(self, epoch: int) -> None:
-        """Select the deterministic shuffle order for one data epoch."""
+        """Recreate the epoch's loader seed on fresh starts, resume and rollover."""
         self.epoch = int(epoch)
+        self.loader_generator.manual_seed((self.seed + self.epoch) % (1 << 64))
 
 
 def validate_row_adapter_config(data: Mapping[str, Any]) -> None:
@@ -507,6 +510,7 @@ def build_train_dataloader(
     loader_kwargs = {
         "batch_size": batch_size,
         "sampler": sampler,
+        "generator": sampler.loader_generator,
         "collate_fn": collate_fn,
         "num_workers": num_workers,
         "pin_memory": pin_memory,

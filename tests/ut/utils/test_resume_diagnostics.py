@@ -139,6 +139,6 @@ def test_fp32_ownership(mode, expected):
     checks = Checks()
     checks.equal("control", 1, 1)
     trace = ["begin.after", "iter.before", "iter.after", "next.before", "next.after", "generate.before"]
-    checks.diagnostics("A", dict(job="A", cpu_trace=[dict(event=name) for name in trace],
+    checks.diagnostics("C", dict(job="C", cpu_trace=[dict(event=name, step=0, sha256="cpu") for name in trace],
                                  steps=[dict(lr=[1])], adam=[dict(status="advanced")], fp32=layout))
     assert checks.status == expected, (layout, checks.errors, checks.missing)

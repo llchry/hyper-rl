@@ -55,7 +55,11 @@ def _job(name, rank):
     publish = ["publish.before", "publish.after"] if name in ("B", "D") else []
     events = ["begin.after", *publish, "iter.before", "iter.after", "next.before", "next.after", "generate.before"]
     events.extend(["generate.before"] * ({"A": 3}.get(name, 1)))
-    record["cpu_trace"] = [dict(event=event, changed=False, step=0) for event in events]
+    start = 2 if publish else 0
+    record["cpu_trace"] = [dict(event=event, changed=False, step=start, sha256="cpu") for event in events]
+    if name != "C":
+        record["cpu_trace"][-1:-1] = [dict(event=event, changed=False, step=3, sha256="cpu")
+                                      for event in ("iter.before", "iter.after")]
     if name in ("B", "D"):
         record.update(S1=deepcopy(state), S2=deepcopy(state), publication=[2, True])
     else:
@@ -103,6 +107,16 @@ def test_single_change(path):
 
     checks = _check(mutate)
     assert checks.status == "FAIL" and any("rank_3" in error for error in checks.errors), checks.errors
+
+
+def test_normal_restart_iterator_drift():
+    """D has no continuous twin but must still reject an extra CPU draw in iter()."""
+    def mutate(records):
+        events = records[3]["cpu_trace"]
+        next(item for item in events if item["event"] == "iter.after")["sha256"] = "advanced"
+
+    checks = _check(mutate, pair="N")
+    assert checks.status == "FAIL" and any("D.rank_3.RNG.iterator" in e for e in checks.errors), checks.errors
 
 
 def test_missing_rank():

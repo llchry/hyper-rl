@@ -32,9 +32,9 @@ def _loader(private):
         range(48), list, batch_size=2, rank=0, world_size=8, seed=42,
         shuffle=True, num_workers=0, pin_memory=False,
     )
-    if private:
-        # Only the disposable control loader gets a private base-seed generator.
-        loader.generator = torch.Generator().manual_seed(42)
+    if not private:
+        # Reproduce the old implicit global draw only in the disposable negative control.
+        loader.generator = None
     return loader, sampler
 
 
@@ -76,7 +76,10 @@ def main():
     original = torch.get_rng_state()
     try:
         for private in (False, True):
-            print("[loader-rng]", json.dumps(experiment(private)), flush=True)
+            result = experiment(private)
+            print("[loader-rng]", json.dumps(result), flush=True)
+            if private and (result["iter_changed"] or not result["tails_equal"]):
+                raise AssertionError("Production loader changed the global CPU RNG on resume")
     finally:
         torch.set_rng_state(original)
 

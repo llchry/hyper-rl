@@ -156,7 +156,7 @@ bash tests/st/run_a3_4l8e_resume.sh check
 | HF 顶层 model_type | deepseek_v4 或 deepseek_v41 |
 | HF 顶层 architectures | 包含 DeepseekV41ForCausalLM |
 | HF 的 v41_model_mode | validation_crop，在存在 text_config 时检查其内部字段 |
-| 自检及入口收集 | 当前版本预期 58 passed，1 test collected |
+| 自检及入口收集 | 当前版本预期 70 passed，1 test collected |
 | 设备与数据 | 8 个可见训练设备，训练集至少 48 行，具备所需两列 |
 
 检查使用 PyArrow 读取元数据，不显示具体样本。若缺少 PyArrow，先在训练环境准备对应读表依赖。工具自检是合成证据检查，尚未训练模型。
@@ -208,7 +208,9 @@ check 会先运行独立的 CPU 对照，使用实际 StatefulDataLoader、48 �
 python -m tests.st._resume_loader_rng
 ```
 
-查看两行 `[loader-rng]`。默认路径若 iter_changed=true、tails_equal=false，而独立 generator 对照为 false、true，说明新建迭代器足以造成全局 CPU RNG 偏移。两组均检查 Step 3 和跨 Epoch 的 Step 4 样本。此对照只在临时 Loader 上改变 generator，正式训练保留原路径。若结果不同，保留两行原始输出，继续查看实机轨迹。
+查看两行 `[loader-rng]`。private_generator=false 是手动关闭隔离的旧行为对照，在 PyTorch 2.10.0 和 torchdata 0.11.0 上预期 iter_changed=true、tails_equal=false。private_generator=true 使用正式实现，必须为 iter_changed=false、tails_equal=true。两组均检查 Step 3 和跨 Epoch 的 Step 4 样本。详见[随机状态隔离设计](checkpoint_resume_loader_rng.zh.md)。
+
+升级后必须使用同一新版本从头生成 A、C 基线，再从本次生成的 Checkpoint 运行 B、D。运行一次 resume 自动完成。旧格式可加载，不承诺复现旧版全局随机轨迹。逐 Rank 的 iter.before 和 iter.after 摘要必须相同，F 组两个恢复步骤的 CPU、设备 RNG 及下一输出也必须分别严格相等。若原生 FP32 覆盖不足或真实训练未消费 RNG，仍按现有检查独立报告，不以本项通过替代总判定。
 
 已有同一套 4L8E 环境时，运行第 3.1 节 check 和第 3.4 节 resume 即可采集本轮专项证据。之前的 reload 结论独立保留。外层可能仍然返回非零，先保留本次输出，不要覆盖旧结果。
 
@@ -283,7 +285,7 @@ for name in ("RL_ST_MODEL", "VLLM_MODEL"):
     if name == "RL_ST_MODEL":
         assert cfg.get("v41_model_mode") == "validation_crop"
 PY
-python -m pytest -q tests/ut/utils/resume_harness_checks.py tests/ut/utils/test_resume_diagnostics.py
+python -m pytest -q tests/ut/utils/resume_harness_checks.py tests/ut/utils/test_resume_diagnostics.py tests/ut/data/test_loader_rng.py
 python -m tests.st._resume_loader_rng
 python -m pytest --collect-only -q tests/st/checkpoint_resume.py
 ```

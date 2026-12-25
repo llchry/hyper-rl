@@ -179,6 +179,7 @@ def test_train_dataloader_uses_deterministic_distributed_sampler(
             {
                 "batch_size": 2,
                 "sampler": sampler,
+                "generator": sampler.loader_generator,
                 "collate_fn": collate_fn,
                 "num_workers": 2,
                 "pin_memory": False,
