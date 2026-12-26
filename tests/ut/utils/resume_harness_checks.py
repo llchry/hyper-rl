@@ -46,7 +46,7 @@ def _job(name, rank):
     state = dict(model={"weight": rank}, optimizer=dict(exp_avg=1, exp_avg_sq=2, step=2,
                                                        fp32_from_fp16_params=[0.9984]),
                  scheduler={"epoch": 2}, dataloader={"yielded": 2}, cpu_rng=[0, 1], device_rng=[2, 3],
-                 progress={"global_step": 2}, next_rng=[4, 5])
+                 progress={"global_step": 2}, next_rng=dict(cpu_rng=[4], device_rng=[5]))
     record = dict(job=name, rank=rank, dp=rank, max_steps=4, closed=True, hardware="fixture",
                   versions={"test": "1"}, updated=True, rng_used=True, lr_changed=True, probe_neutral=True,
                   adam_advanced=True, steps=[], saves=[],
@@ -60,6 +60,14 @@ def _job(name, rank):
     if name != "C":
         record["cpu_trace"][-1:-1] = [dict(event=event, changed=False, step=3, sha256="cpu")
                                       for event in ("iter.before", "iter.after")]
+    initial = dict(cpu_rng=[9], device_rng=[8], next_rng=dict(cpu_rng=[7], device_rng=[6]))
+    if name == "C":
+        record["rng_control"] = dict(before=initial, advanced=deepcopy(
+            {key: state[key] for key in ("cpu_rng", "device_rng", "next_rng")}))
+    elif name == "D":
+        record["rng_control"] = dict(pre_load=initial)
+    else:
+        record["rng_used"] = False
     if name in ("B", "D"):
         record.update(S1=deepcopy(state), S2=deepcopy(state), publication=[2, True])
     else:
@@ -107,6 +115,70 @@ def test_single_change(path):
 
     checks = _check(mutate)
     assert checks.status == "FAIL" and any("rank_3" in error for error in checks.errors), checks.errors
+
+
+@pytest.mark.parametrize("key", ["cpu_rng", "device_rng"])
+@pytest.mark.parametrize("fault", ["skip", "extra_draw", "same_start", "missing"])
+def test_rng_control(key, fault):
+    """A skipped restore or extra draw must fail even if the other stream is correct."""
+    def mutate(records):
+        record = records[2]
+        pre = record["rng_control"]["pre_load"]
+        if fault == "skip":
+            record["S2"][key] = pre[key]
+            record["S2"]["next_rng"][key] = pre["next_rng"][key]
+        elif fault == "extra_draw":
+            record["S2"]["next_rng"][key] = [99]
+        elif fault == "same_start":
+            pre[key] = record["S1"][key]
+        else:
+            del record["rng_control"]
+
+    checks = _check(mutate, pair="N")
+    expected = "FAIL" if fault in ("skip", "extra_draw") else "INCONCLUSIVE"
+    assert checks.status == expected, (checks.errors, checks.missing)
+    assert any(f"VALID-004.{key}" in s for s in checks.errors + checks.missing), checks.status
+
+
+@pytest.mark.parametrize("key", ["cpu_rng", "device_rng"])
+def test_no_rng_stimulus(key):
+    """The source must have independently advanced both live generators."""
+    source = _job("C", 0)
+    source["rng_control"]["before"][key] = source["S0"][key]
+    checks = Checks()
+    checks.controlled_rng("N", source, _job("D", 0))
+    assert checks.status == "FAIL", checks.errors
+
+
+@pytest.mark.parametrize("fault", ["dtype", "count", "export", "model"])
+def test_native_layout_corruption(fault):
+    """Native FP32 requires direct ownership, no masters and strict model equality."""
+    jobs = {name: {i: _job(name, i) for i in range(8)} for name in "AB"}
+    for records in jobs.values():
+        for record in records.values():
+            record["fp32"] = _native()
+            for key in ("S0", "S1", "S2"):
+                if key in record:
+                    record[key]["optimizer"]["fp32_from_fp16_params"] = {}
+    if fault == "dtype":
+        jobs["B"][0]["fp32"]["model_dtypes"] = {"torch.bfloat16": 1}
+    elif fault == "count":
+        jobs["B"][0]["fp32"]["direct"] = 0
+    elif fault == "export":
+        jobs["A"][0]["S0"]["optimizer"]["fp32_from_fp16_params"] = {"p": 1}
+    else:
+        jobs["B"][0]["S2"]["model"]["weight"] += 1
+    checks = Checks()
+    for name, records in jobs.items():
+        checks.job(name, records)
+    checks.pair("F", jobs["A"], jobs["B"])
+    assert checks.status == "FAIL", (checks.errors, checks.missing)
+
+
+def _native():
+    return dict(native_only=True, direct=1, independent=0, exported=0, bindings={},
+                invalid=[], unresolved=[], extra=[], model_dtypes={"torch.float32": 1},
+                optimizer_dtypes={"torch.float32": 1})
 
 
 def test_normal_restart_iterator_drift():
@@ -229,7 +301,13 @@ def test_four_job_reporting(tmp_path, monkeypatch, gap, flash):
         for rank in range(8):
             if gap and job == "D" and rank == 3:
                 continue
-            (path / f"rank_{rank}.json").write_text(json.dumps(_job(job, rank)), encoding="utf-8")
+            record = _job(job, rank)
+            if flash:
+                record["fp32"] = _native()
+                for key in ("S0", "S1", "S2"):
+                    if key in record:
+                        record[key]["optimizer"]["fp32_from_fp16_params"] = {}
+            (path / f"rank_{rank}.json").write_text(json.dumps(record), encoding="utf-8")
 
     monkeypatch.setattr(suite.runtime, "execute", execute)
     report = {"jobs": {}, "status": "RUNNING"}
@@ -240,6 +318,8 @@ def test_four_job_reporting(tmp_path, monkeypatch, gap, flash):
     expected = "INCONCLUSIVE" if gap else "PASS"
     assert json.loads((tmp_path / "result.json").read_text())["status"] == expected, report
     assert expected in (tmp_path / "report.md").read_text(encoding="utf-8"), report
+    assert report["coverage"]["independent_fp32"] == ("NOT_COVERED" if flash else "OBSERVED"), report
+    assert report["coverage"]["controlled_rng_records"] == 16 - int(gap), report
 
 
 @pytest.mark.parametrize("field", ["updated", "adam_advanced"])

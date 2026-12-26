@@ -101,6 +101,7 @@ def _install(stack, trainer, record):
     row = {}
     original_save, original_load = backend.dcp_save, backend.dcp_load
     original_begin, original_step = manager.begin, trainer._train_step
+    original_complete = manager.complete_step
     original_commit = manager._write_metadata
     original_generate, original_update = trainer.rollout_manager.generate, actor.update
     original_publish, original_opt = engine.update_weights, actor._optimizer_step
@@ -115,6 +116,21 @@ def _install(stack, trainer, record):
                   lambda: _describe(torch.get_rng_state())["sha256"])
 
     stack.enter_context(trace_loader(trainer.train_dataloader, mark))
+
+    def rng_snapshot():
+        state_now = _rng(trainer)
+        snapshot = _runtime(trainer, state_now)
+        record["probe_neutral"] &= _describe(state_now) == _describe(_rng(trainer))
+        return snapshot
+
+    def complete(current, **kwargs):
+        # C stops at this commit. Only this test stimulus touches the live generators.
+        if record["job"] == "C" and current.global_step == 2:
+            before = rng_snapshot()
+            torch.rand(8, device="cpu")
+            torch.rand(8, device=trainer.device)
+            record["rng_control"] = dict(before=before, advanced=rng_snapshot())
+        return original_complete(current, **kwargs)
 
     def save(data, **kwargs):
         if state.global_step == 2 and "model" in data:
@@ -144,6 +160,8 @@ def _install(stack, trainer, record):
 
     def begin(current):
         nonlocal initial_model, initial_lr
+        if record["job"] == "D":
+            record["rng_control"] = dict(pre_load=rng_snapshot())
         original_begin(current)
         mark("begin.after")
         if manager.load_path:
@@ -237,7 +255,7 @@ def _install(stack, trainer, record):
     for obj, key, wrapper in (
         (backend, "pickle", SimpleNamespace(dumps=serialize)), (backend, "dcp_save", save),
         (backend, "dcp_load", load), (manager, "_write_metadata", commit), (manager, "begin", begin),
-        (trainer, "_next_batch", next_batch),
+        (manager, "complete_step", complete), (trainer, "_next_batch", next_batch),
         (engine, "update_weights", publish), (trainer.rollout_manager, "generate", generate),
         (actor, "update", update), (actor, "_optimizer_step", optimizer_step), (trainer, "_train_step", train_step),
     ):

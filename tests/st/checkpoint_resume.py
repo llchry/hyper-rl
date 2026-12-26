@@ -136,7 +136,14 @@ def _identity(directory):
 
 
 def _report(output, report, checks):
-    report.update(checks=checks.count, errors=checks.errors, missing=checks.missing)
+    records = [rec for job in report["jobs"].values() for rec in job.get("diagnostics", {}).values()]
+    layouts = [rec["fp32"] for rec in records]
+    coverage = {
+        "native_only_records": sum(bool(layout.get("native_only")) for layout in layouts),
+        "independent_fp32": "OBSERVED" if any(layout.get("independent") for layout in layouts) else "NOT_COVERED",
+        "controlled_rng_records": sum(bool(rec.get("rng_control")) for rec in records),
+    }
+    report.update(checks=checks.count, errors=checks.errors, missing=checks.missing, coverage=coverage)
     (output / "result.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     lines = ["# Checkpoint resume 1A", "", f"**{report['status']}**", "",
              "FORK-001–004 / INT-001 / DATA-002,003,005 / RNG / POLICY / VALID",
@@ -146,7 +153,12 @@ def _report(output, report, checks):
              "", f"Commit `{report.get('commit', 'unknown')}`", "", "## Jobs", ""]
     for name, details in report["jobs"].items():
         lines.append(f"- [{name} log](phase-{details['phase']}.log) · {details['status']}")
-    lines.extend(["", "## Findings", ""])
+    lines.extend(["", "## Coverage", "",
+                  f"- Native FP32 records: {coverage['native_only_records']}/{len(records)}",
+                  f"- Independent FP32 master parameters: {coverage['independent_fp32']}",
+                  f"- Controlled RNG records (C/D): {coverage['controlled_rng_records']}/16",
+                  "- A/B use natural training. C advances CPU and device RNG before saving step 2.",
+                  "", "## Findings", ""])
     for finding in checks.errors + checks.missing + ([report["reason"]] if "reason" in report else []):
         lines.append(f"- {finding}")
     (output / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -215,6 +227,7 @@ def _run(output, report, checks):
                 cpu_changes=[(event["step"], event["event"]) for event in rec.get("cpu_trace", [])
                              if event["changed"]],
                 adam=[item["status"] for item in rec.get("adam", [])],
+                rng_used=rec.get("rng_used"), rng_control=rec.get("rng_control"),
                 fp32={key: value for key, value in rec.get("fp32", {}).items() if key != "bindings"},
             ) for rank, rec in records.items()
         }

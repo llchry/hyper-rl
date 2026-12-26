@@ -156,7 +156,7 @@ bash tests/st/run_a3_4l8e_resume.sh check
 | HF 顶层 model_type | deepseek_v4 或 deepseek_v41 |
 | HF 顶层 architectures | 包含 DeepseekV41ForCausalLM |
 | HF 的 v41_model_mode | validation_crop，在存在 text_config 时检查其内部字段 |
-| 自检及入口收集 | 当前版本预期 70 passed，1 test collected |
+| 自检及入口收集 | 当前版本预期 88 passed，1 test collected |
 | 设备与数据 | 8 个可见训练设备，训练集至少 48 行，具备所需两列 |
 
 检查使用 PyArrow 读取元数据，不显示具体样本。若缺少 PyArrow，先在训练环境准备对应读表依赖。工具自检是合成证据检查，尚未训练模型。
@@ -210,7 +210,11 @@ python -m tests.st._resume_loader_rng
 
 查看两行 `[loader-rng]`。private_generator=false 是手动关闭隔离的旧行为对照，在 PyTorch 2.10.0 和 torchdata 0.11.0 上预期 iter_changed=true、tails_equal=false。private_generator=true 使用正式实现，必须为 iter_changed=false、tails_equal=true。两组均检查 Step 3 和跨 Epoch 的 Step 4 样本。详见[随机状态隔离设计](checkpoint_resume_loader_rng.zh.md)。
 
-升级后必须使用同一新版本从头生成 A、C 基线，再从本次生成的 Checkpoint 运行 B、D。运行一次 resume 自动完成。旧格式可加载，不承诺复现旧版全局随机轨迹。逐 Rank 的 iter.before 和 iter.after 摘要必须相同，F 组两个恢复步骤的 CPU、设备 RNG 及下一输出也必须分别严格相等。若原生 FP32 覆盖不足或真实训练未消费 RNG，仍按现有检查独立报告，不以本项通过替代总判定。
+升级后必须使用同一新版本从头生成 A、C 基线，再从本次生成的 Checkpoint 运行 B、D。运行一次 resume 自动完成。旧格式可加载，不承诺复现旧版全局随机轨迹。逐 Rank 的 iter.before 和 iter.after 摘要必须相同，F 组两个恢复步骤的 CPU、设备 RNG 及下一输出也必须分别严格相等。
+
+A/B 保留自然训练轨迹。VALID-004 的受控验证放在 C/D。C 在 Step 2 更新和发布完成后、调用真实保存函数前，分别从 CPU 和当前设备的默认生成器抽取 8 个随机数。D 在真实加载前采集起始状态。各 Rank 的 rng_control 记录 C 的 before、advanced 和 D 的 pre_load，包含状态及从副本计算的下一输出。观测动作不应推进训练随机数。
+
+两种生成器必须分别证明受控抽取确实生效、保存内容与抽取后相等、加载前与目标不同、恢复后与目标一致。缺少有效对照时为 INCONCLUSIVE，保存或恢复结果不匹配时为 FAIL。rng_used 只展示自然或受控运行的净变化。旧版结果缺少受控证据，须重新运行四个作业。
 
 已有同一套 4L8E 环境时，运行第 3.1 节 check 和第 3.4 节 resume 即可采集本轮专项证据。之前的 reload 结论独立保留。外层可能仍然返回非零，先保留本次输出，不要覆盖旧结果。
 
@@ -218,9 +222,9 @@ python -m tests.st._resume_loader_rng
 | --- | --- | --- |
 | RNG 定位 | cpu_trace 按顺序记录 begin 后、恢复发布前后、iter 前后、取批前后、生成前的 CPU 状态摘要 | step 为当时已完成的步数。changed 相对上一次采集。只有相邻前后记录才能定位具体调用，跨事件变化需进一步排查 |
 | Adam 推进 | adam 中每次更新的 before、after、status | counts 键为优化器序号、参数组序号，可附参数序号。检查每次推进 1、动量存在和非零。unknown 为缺证，counter_mismatch 为错误 |
-| FP32 布局 | fp32 中的 model_dtypes、optimizer_dtypes、direct、independent、exported、bindings | native_only 表示原生 FP32 直接更新，独立副本未覆盖。存在独立主参数时检查其存储、映射和实际导出内容。缺失或变化判失败，空映射不能通过 |
+| FP32 布局 | fp32 中的 model_dtypes、optimizer_dtypes、direct、independent、exported、bindings | 原生 FP32 要求可训练参数全部直接绑定、模型和优化器类型与数量相符、无独立导出。独立主参数存在时仍严格检查映射、导出内容和恢复一致性 |
 
-result.json 的 jobs 下各阶段都有 diagnostics，按 Rank 汇总 CPU 状态变化位置、Adam 结果和 FP32 布局。详查时使用原始 Rank 文件。S0、S1、S2 和同阶段 RNG 仍严格比较。
+result.json 的 jobs 下各阶段都有 diagnostics，按 Rank 汇总 CPU 状态变化位置、Adam 结果和 FP32 布局。详查时使用原始 Rank 文件。S0、S1、S2 和同阶段 RNG 仍严格比较。 coverage 中 native_only_records 表示原生 FP32 记录数，independent_fp32 为 NOT_COVERED 时不宣称验证了独立主参数。OBSERVED 只表示观察到该布局，是否通过仍以实际比较结果为准。完整 C/D 应有 16 份受控记录。
 
 ### 3.4 执行正式续训
 

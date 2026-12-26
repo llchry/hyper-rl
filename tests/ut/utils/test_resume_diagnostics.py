@@ -120,7 +120,7 @@ def test_adam_lazy_init():
 
 
 @pytest.mark.parametrize("mode,expected", [
-    ("native", "INCONCLUSIVE"), ("independent", "PASS"), ("omitted", "FAIL"),
+    ("native", "PASS"), ("independent", "PASS"), ("omitted", "FAIL"),
     ("changed", "FAIL"), ("alias", "INCONCLUSIVE"),
 ])
 def test_fp32_ownership(mode, expected):
@@ -142,3 +142,36 @@ def test_fp32_ownership(mode, expected):
     checks.diagnostics("C", dict(job="C", cpu_trace=[dict(event=name, step=0, sha256="cpu") for name in trace],
                                  steps=[dict(lr=[1])], adam=[dict(status="advanced")], fp32=layout))
     assert checks.status == expected, (layout, checks.errors, checks.missing)
+
+
+@pytest.mark.parametrize("fault", ["none", "skip_cpu", "skip_device", "advance_cpu"])
+def test_controlled_generators(fault):
+    """Use two independent CPU generators to exercise restore faults without an accelerator."""
+    import torch
+
+    def snapshot(streams):
+        state = {key: gen.get_state().tolist() for key, gen in streams.items()}
+        outputs = {}
+        for key, gen in streams.items():
+            clone = torch.Generator()
+            clone.set_state(gen.get_state())
+            outputs[key] = torch.rand(8, generator=clone).tolist()
+        return dict(state, next_rng=outputs)
+
+    streams = {key: torch.Generator().manual_seed(seed) for seed, key in enumerate(("cpu_rng", "device_rng"))}
+    before = snapshot(streams)
+    for gen in streams.values():
+        torch.rand(8, generator=gen)
+    saved = snapshot(streams)
+    restart = {key: torch.Generator().manual_seed(42) for key in streams}
+    pre_load = snapshot(restart)
+    skipped = {"skip_cpu": "cpu_rng", "skip_device": "device_rng"}.get(fault)
+    for key, gen in restart.items():
+        if key != skipped:
+            gen.set_state(streams[key].get_state())
+    if fault == "advance_cpu":
+        torch.rand(1, generator=restart["cpu_rng"])
+    checks = Checks()
+    checks.controlled_rng("N", dict(S0=saved, rng_control=dict(before=before, advanced=saved)),
+                          dict(S2=snapshot(restart), rng_control=dict(pre_load=pre_load)))
+    assert checks.status == ("PASS" if fault == "none" else "FAIL"), checks.errors
