@@ -92,7 +92,7 @@ def _lr(trainer):
     return [float(group["lr"]) for group in trainer.actor.optimizer.param_groups]
 
 
-def _install(stack, trainer, record):
+def _install(stack, trainer, record, transaction_dir=None):
     """Use the existing serialization and decode calls as the S0 and S1 observation points."""
     manager = trainer.checkpoints
     state = trainer.state
@@ -106,6 +106,8 @@ def _install(stack, trainer, record):
     original_generate, original_update = trainer.rollout_manager.generate, actor.update
     original_publish, original_opt = engine.update_weights, actor._optimizer_step
     original_next = trainer._next_batch
+    capture = 4 if record["job"] == "tx-post" else 2
+    restart = int(Path(manager.load_path).name.split("_")[-1]) if transaction_dir and manager.load_path else 2
     initial_rng = _describe(_rng(trainer))
     initial_model = digest(_model(trainer))
     initial_lr = _lr(trainer)
@@ -133,7 +135,7 @@ def _install(stack, trainer, record):
         return original_complete(current, **kwargs)
 
     def save(data, **kwargs):
-        if state.global_step == 2 and "model" in data:
+        if state.global_step == capture and "model" in data:
             record["S0"] = {"model": _describe(data["model"]), "progress": _progress(state)}
         return original_save(data, **kwargs)
 
@@ -142,10 +144,15 @@ def _install(stack, trainer, record):
         record["saves"].append(current.global_step)
 
     def serialize(data):
-        if state.global_step == 2:
+        if state.global_step == capture and not (transaction_dir and manager.load_path):
             before = _describe(_rng(trainer))
             record["S0"].update(_runtime(trainer, data))
             record["fp32"] = fp32_layout(actor, data["optimizer"], _describe)
+            if transaction_dir:
+                from tests.st._transaction_probe import write_event
+                write_event(transaction_dir / f"saved-{record['rank']}.json",
+                            dict(rank=record["rank"], dp=record["dp"], step=capture, lr=_lr(trainer),
+                                 fp32=record["fp32"], state=record["S0"]))
             record["probe_neutral"] &= before == _describe(_rng(trainer))
         return pickle.dumps(data)
 
@@ -188,7 +195,7 @@ def _install(stack, trainer, record):
         return result
 
     def publish(snapshot):
-        if manager.load_path and not record["steps"] and snapshot.version == 2:
+        if manager.load_path and not record["steps"] and snapshot.version == restart:
             same = snapshot.payload is actor.actor_model and digest(_model(trainer)) == initial_model
             mark("publish.before")
             result = original_publish(snapshot)
@@ -224,7 +231,7 @@ def _install(stack, trainer, record):
         after = adam_snapshot(actor.optimizer, True)
         status = adam_progress(before, after, fresh=not manager.load_path and not record["adam"])
         record["adam"].append(dict(step=state.global_step + 1, before=before, after=after, status=status))
-        if state.global_step == (2 if manager.load_path else 1):
+        if state.global_step == (restart if manager.load_path else 1):
             record["adam_advanced"] |= status == "advanced"
         return result
 
@@ -237,7 +244,7 @@ def _install(stack, trainer, record):
         row.update(step=step, epoch=state.epoch, published=engine.policy_version, after_lr=_lr(trainer))
         record["steps"].append(dict(row))
         record["lr_changed"] |= row["after_lr"] != initial_lr
-        if step == (3 if manager.load_path else 2):
+        if step == (restart + 1 if manager.load_path else 2):
             record["updated"] = digest(_model(trainer)) != initial_model
             record["rng_used"] = initial_rng != _describe(_rng(trainer))
         if step % 2 == 0:
@@ -248,7 +255,11 @@ def _install(stack, trainer, record):
                 raise RuntimeError(f"Incomplete or incompatible commit at {directory}")
             if not record["saves"] or record["saves"][-1] != step:
                 raise RuntimeError("Stop requested before all ranks acknowledged the checkpoint")
-            if record["job"] == "C" and step == 2:
+            if transaction_dir and step == 2 and record["rank"] == 0:
+                from tests.st._transaction_probe import write_event
+                from tests.st.checkpoint_resume import _identity
+                write_event(transaction_dir / "identity.json", _identity(directory))
+            if record["job"] in ("C", "tx-retry") and step == 2:
                 dist.barrier()
                 state.max_steps = step
 
@@ -275,11 +286,23 @@ def observe(job, output, entry):
                       versions=_versions())
         if trainer.evaluator is not None or trainer.checkpoints.config.get("save_final", True):
             raise ValueError("Disable evaluation and final export for controlled loop termination")
-        if maximum != 4 or len(trainer.train_dataloader) != 3 or trainer.parallel_dims.dp_size != 8:
-            raise ValueError("Expected four steps, three batches per epoch and DP8")
+        transaction = job.startswith("tx-")
+        if (maximum != (10 if transaction else 4) or len(trainer.train_dataloader) != 3
+                or trainer.parallel_dims.dp_size != 8):
+            raise ValueError("Unexpected training horizon, batches per epoch or DP size")
+        if job == "tx-reject":
+            from tests.st._transaction_probe import reject
+            try:
+                reject(trainer.checkpoints, Path(output), record["rank"])
+            finally:
+                trainer.lifecycle.close()
+            return
         try:
             with ExitStack() as stack:
-                _install(stack, trainer, record)
+                _install(stack, trainer, record, Path(output) if transaction else None)
+                if job in ("tx-first", "tx-fallback", "tx-overwrite", "tx-post"):
+                    from tests.st._transaction_probe import install
+                    install(stack, backend, trainer, record, Path(output), dist.barrier)
                 original(trainer)
                 record["closed"] = True
         finally:

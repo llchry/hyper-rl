@@ -133,19 +133,19 @@ class Checks:
                     self.missing.append(f"{label}.{field}.indistinguishable")
                 self.equal(f"{label}.{field}.restored", saved, restored)
 
-    def diagnostics(self, path, record):
+    def diagnostics(self, path, record, *, iterator_steps=None):
         """Keep attribution separate from the strict cross-job state checks."""
         trace = record.get("cpu_trace", [])
         events = [item["event"] for item in trace]
         required = ["begin.after", "iter.before", "iter.after", "next.before", "next.after", "generate.before"]
-        if record["job"] in ("B", "D"):
+        if record["job"] in ("B", "D", "tx-restore"):
             required[1:1] = ["publish.before", "publish.after"]
         if (events[:len(required)] != required
                 or events.count("generate.before") != len(record["steps"])
                 or events.count("iter.before") != events.count("iter.after")):
             self.missing.append(path + ".RNG.trace")
         starts = [i for i, event in enumerate(events) if event == "iter.before"]
-        expected = {"A": [0, 3], "B": [2, 3], "C": [0], "D": [2, 3]}[record["job"]]
+        expected = iterator_steps or {"A": [0, 3], "B": [2, 3], "C": [0], "D": [2, 3]}[record["job"]]
         if [trace[i].get("step") for i in starts] != expected:
             self.missing.append(path + ".RNG.iterator_coverage")
         for i in starts:

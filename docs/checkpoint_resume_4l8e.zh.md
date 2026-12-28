@@ -156,7 +156,7 @@ bash tests/st/run_a3_4l8e_resume.sh check
 | HF 顶层 model_type | deepseek_v4 或 deepseek_v41 |
 | HF 顶层 architectures | 包含 DeepseekV41ForCausalLM |
 | HF 的 v41_model_mode | validation_crop，在存在 text_config 时检查其内部字段 |
-| 自检及入口收集 | 当前版本预期 88 passed，1 test collected |
+| 自检及入口收集 | A3 Linux 预期 105 passed，1 test collected，包含独立会话子进程清理自检 |
 | 设备与数据 | 8 个可见训练设备，训练集至少 48 行，具备所需两列 |
 
 检查使用 PyArrow 读取元数据，不显示具体样本。若缺少 PyArrow，先在训练环境准备对应读表依赖。工具自检是合成证据检查，尚未训练模型。
@@ -233,6 +233,62 @@ bash tests/st/run_a3_4l8e_resume.sh resume
 ```
 
 此命令仅执行一次。它调用 pytest，框架自动启动各阶段的 8 个进程。不要外套 torchrun、不要手动杀进程、不要改 max_steps。记下 Console log 和 Resume evidence 两行路径。脚本保留 pytest 退出码。
+
+### 3.5 独立运行保存中断测试
+
+沿用第 2 节的 A3、4L8E 和数据目录变量。先运行 `check`，确认 Linux 子进程清理自检通过。
+若上一轮没有新版 C/D 受控 RNG 证据，请另跑一次 `resume`。两组测试可以独立执行，不能互相代替。
+使用独占 8 卡的 Linux 训练环境，需要可读的 `/proc` 和子进程收养权限。
+每个场景单独创建目录，保留约 5 至 6 份完整或部分断点，先按实测单份大小预留磁盘空间。
+
+建议先跑已有断点回退，检查报告后再逐个运行其他三项。
+
+```bash
+df -h "$RL_ST_RESULT_ROOT" /dev/shm
+export RL_ST_TIMEOUT=3600
+bash tests/st/run_a3_4l8e_resume.sh txn-fallback
+```
+
+| 用例 | 命令参数 | 故障时点 | 恢复要求 |
+| --- | --- | --- | --- |
+| TXN-001 | txn-first | 第 2 步模型写完，尚未写 Rank 状态 | 拒载，确认无更早提交，在新目录从头重训并从新第 2 步恢复 |
+| TXN-002 | txn-fallback | 第 4 步 Rank 1 至 7 已保存，Rank 0 尚未写运行状态 | 拒载第 4 步，从第 2 步重算第 3、4 步 |
+| TXN-003 | txn-overwrite | 第 4 步已提交，再次保存同一步，旧标记失效后且新模型落盘前 | 拒载第 4 步，从第 2 步重算 |
+| TXN-004 | txn-post | 第 4 步完成标记已替换，Rank 0 尚未返回 | 直接从第 4 步恢复，第 5 步开始更新 |
+
+```bash
+bash tests/st/run_a3_4l8e_resume.sh txn-first
+bash tests/st/run_a3_4l8e_resume.sh txn-overwrite
+bash tests/st/run_a3_4l8e_resume.sh txn-post
+```
+
+也可以用 `bash tests/st/run_a3_4l8e_resume.sh txn-all` 按编号串行执行，首个未通过即停。
+该命令重新运行全部四项。每个子作业独立计时，超时或端口未释放时停止。
+监督进程只终止本轮启动器及收养的后代，包含独立会话的推理进程。请勿手动强杀监督进程。
+
+每个场景都固定 `max_steps=10`、`save_steps=2`、48 条样本、每轮 3 步。
+首个子作业的退出码应为 `-9`，还要有 `hit.json` 和暂停在故障点的 Rank 0 被终止的记录。
+对残缺目录，新进程调用真实分布式预检，8 个 Rank 都须明确报告缺少完成标记。
+后续子作业正常退出，测试显式指定恢复目录，训练到第 10 步。
+检查保存前、解码后和恢复生效后的状态、首轮发布、实际样本、跨轮迭代器 RNG、学习率衔接和优化器推进。
+对原断点检查文件清单、长度和修改时间，恢复内容另做逐 Rank 状态比较。
+
+按控制台打印的实际路径查看结果，保留报告、配置、探针和日志，避免打包权重。
+
+```bash
+cd "$RL_ST_RESULT_ROOT"
+run=txn-fallback-替换为本轮目录后缀
+cat "$run/report.md"
+python -m json.tool "$run/result.json"
+find "$run" -type d \( -name checkpoints -o -name '*-runtime' -o -name torch_extensions \) -prune -o \
+  -type f \( -name '*.json' -o -name '*.yaml' -o -name '*.log' -o -name '*.md' \) -print0 |
+  tar --null -T - -czf "$run-evidence.tar.gz"
+cd -
+```
+
+仅 `PASS` 代表本场景通过。`INCONCLUSIVE` 表示证据不足，`FAIL` 时先查看报告中的原因和对应阶段日志。
+本组验证单机进程树遭遇 SIGKILL 后的行为，回退路径由测试显式选择。
+自动寻找断点、单 Rank 故障、掉电持久性、多机和训练精度一致性仍需分别验证。
 
 ## 4. 正式测试期间应看到什么
 
