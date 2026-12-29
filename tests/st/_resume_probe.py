@@ -252,7 +252,8 @@ def _install(stack, trainer, record, transaction_dir=None):
         if step % 2 == 0:
             directory = manager.directory(step)
             marker = json.loads((directory / "checkpoint_complete.json").read_text())
-            if (marker["step"] != step or marker["world_size"] != 8 or not marker["optimizer_fp32_main_params"]
+            if (marker["step"] != step or marker["world_size"] != dist.get_world_size()
+                    or not marker["optimizer_fp32_main_params"]
                     or not (directory / f"rank_{dist.get_rank()}").is_dir()):
                 raise RuntimeError(f"Incomplete or incompatible commit at {directory}")
             if not record["saves"] or record["saves"][-1] != step:
@@ -275,7 +276,7 @@ def _install(stack, trainer, record, transaction_dir=None):
         stack.enter_context(patch.object(obj, key, wrapper))
 
 
-def observe(job, output, entry):
+def observe(job, output, entry, *, world=8):
     """Install probes only inside one dedicated training rank and restore all wrappers on exit."""
     original = SyncTrainer.train
 
@@ -288,9 +289,12 @@ def observe(job, output, entry):
                       versions=_versions())
         if trainer.evaluator is not None or trainer.checkpoints.config.get("save_final", True):
             raise ValueError("Disable evaluation and final export for controlled loop termination")
+        if world == 16:
+            mesh = trainer.parallel_dims
+            record["expert_mesh"] = [int(mesh.ep_size), int(mesh.ep_rank), int(mesh.edp_shard_size)]
         transaction = job.startswith("tx-")
         if (maximum != (10 if transaction else 4) or len(trainer.train_dataloader) != 3
-                or trainer.parallel_dims.dp_size != 8):
+                or trainer.parallel_dims.dp_size != world or dist.get_world_size() != world):
             raise ValueError("Unexpected training horizon, batches per epoch or DP size")
         if job == "tx-reject":
             from tests.st._transaction_probe import reject

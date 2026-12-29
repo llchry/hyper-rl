@@ -189,11 +189,11 @@ class Checks:
         elif layout["independent"] != len(layout["bindings"]) or layout["exported"] != layout["independent"]:
             self.errors.append(path + ".FP32.binding_count")
 
-    def job(self, name, ranks):
+    def job(self, name, ranks, *, world=8):
         """Enforce evidence completeness, non-trivial training and expected DP ownership."""
         steps = {"A": [1, 2, 3, 4], "B": [3, 4], "C": [1, 2], "D": [3, 4]}[name]
         owners = []
-        for rank in range(8):
+        for rank in range(world):
             path = f"{name}.rank_{rank}"
             record = ranks.get(rank)
             if not record:
@@ -211,7 +211,7 @@ class Checks:
                 owners.append(record["dp"])
                 self.diagnostics(path, record)
                 for row in record["steps"]:
-                    self.step(path, row, record["dp"])
+                    self.step(path, row, record["dp"], world=world)
                 if name in ("B", "D"):
                     self.equal(path + ".publication", [2, True], record["publication"])
                     self.equal(path + ".S1-S2", record["S1"], record["S2"])
@@ -226,17 +226,17 @@ class Checks:
                 self.equal(path + ".epoch", 0 if name == "C" else 1, record["steps"][-1]["epoch"])
             except (KeyError, IndexError, TypeError) as error:
                 self.missing.append(f"{path}: {error}")
-        if len(owners) == 8:
-            self.equal(name + ".dp", list(range(8)), sorted(owners))
+        if len(owners) == world:
+            self.equal(name + ".dp", list(range(world)), sorted(owners))
             for key in ("updated", "adam_advanced"):
                 if not any(record.get(key) for record in ranks.values()):
                     self.missing.append(name + ".VALID.inactive." + key)
 
-    def step(self, path, row, dp):
+    def step(self, path, row, dp, *, world=8):
         """Validate consumed batches and version evidence only after successful updates."""
         step = row["step"]
         path += f".step_{step}"
-        epoch, samples = expected_batch(step, dp)
+        epoch, samples = expected_batch(step, dp, size=6 * world, world=world)
         self.equal(path + ".DATA", [epoch, samples], [row["epoch"], row["samples"]])
         for key in ("prompt", "prompt_ids", "tokens", "mask", "attention", "rng", "next_rng", "lr", "after_lr",
                     "responses", "valid_tokens", "trajectory_ids"):
@@ -250,9 +250,9 @@ class Checks:
         else:
             self.equal(path + ".served", [step - 1], sorted(set(row["served"])))
 
-    def pair(self, name, source, resumed):
+    def pair(self, name, source, resumed, *, world=8):
         """Only F has a same-history continuation for RNG, sample and LR comparison."""
-        for rank in range(8):
+        for rank in range(world):
             path = f"{name}.rank_{rank}"
             try:
                 left, right = source[rank], resumed[rank]
