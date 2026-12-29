@@ -51,7 +51,7 @@ def _drain():
     return sorted(killed)
 
 
-def supervise(args, cwd, log, timeout, details, hit=None):
+def supervise(args, cwd, log, timeout, details, hit=None, *, peer_failure=None):
     """Require a live fault boundary and bound both job execution and cleanup."""
     if _children() or (hit and hit.exists()):
         raise RuntimeError("Unexpected child or stale injection evidence")
@@ -60,6 +60,8 @@ def supervise(args, cwd, log, timeout, details, hit=None):
         process = subprocess.Popen(args, start_new_session=True, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT)
         try:
             while process.poll() is None:
+                if peer_failure is not None and peer_failure.exists():
+                    raise RuntimeError(f"Peer node failed, see {peer_failure}")
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"Phase exceeded {timeout}s")
                 if hit and hit.is_file():
