@@ -156,7 +156,7 @@ bash tests/st/run_a3_4l8e_resume.sh check
 | HF 顶层 model_type | deepseek_v4 或 deepseek_v41 |
 | HF 顶层 architectures | 包含 DeepseekV41ForCausalLM |
 | HF 的 v41_model_mode | validation_crop，在存在 text_config 时检查其内部字段 |
-| 自检及入口收集 | A3 Linux 预期 105 passed，1 test collected，包含独立会话子进程清理自检 |
+| 自检及入口收集 | A3 Linux 预期 125 passed，1 test collected，包含独立会话子进程清理自检 |
 | 设备与数据 | 8 个可见训练设备，训练集至少 48 行，具备所需两列 |
 
 检查使用 PyArrow 读取元数据，不显示具体样本。若缺少 PyArrow，先在训练环境准备对应读表依赖。工具自检是合成证据检查，尚未训练模型。
@@ -289,6 +289,60 @@ cd -
 仅 `PASS` 代表本场景通过。`INCONCLUSIVE` 表示证据不足，`FAIL` 时先查看报告中的原因和对应阶段日志。
 本组验证单机进程树遭遇 SIGKILL 后的行为，回退路径由测试显式选择。
 自动寻找断点、单 Rank 故障、掉电持久性、多机和训练精度一致性仍需分别验证。
+
+### 3.6 断点损坏与兼容性测试
+
+沿用第 2 节的 4L8E 模型、数据和结果目录。每条命令独立训练至第 2 步并正常停止。
+新进程先加载未损坏的断点，比较 8 个 Rank 的保存、解码、恢复摘要和第 3 步样本。
+对照通过后才执行负向测试。测试不会在损坏状态上更新模型，也不会修改既有 TXN 目录。
+
+```bash
+git pull --ff-only
+git log -1 --oneline
+df -h "$RL_ST_RESULT_ROOT" /dev/shm
+bash tests/st/run_a3_4l8e_resume.sh check
+bash tests/st/run_a3_4l8e_resume.sh err-meta
+```
+
+先看控制台输出的 `err-meta-*/report.md`。本组共 3 次启动，最后一次启动在同一组 8 个进程中分别执行 10 个预检。
+每个视图单独复制元数据，其他文件只读引用本轮新断点。每项要求所有 Rank 都收到对应原因的预检拒绝。
+
+| 用例 | 变化 | 预期 |
+| --- | --- | --- |
+| ERR-001～004 | 路径不存在、缺完成标记、缺进度、缺 Rank 3 目录 | 明确指出缺失对象 |
+| ERR-007～009 | Schema 不支持、进度与标记步数不一致、标记声明 16 卡 | 拒绝不兼容元数据，仍在 8 卡上执行 |
+| ERR-010～012 | 优化器拓扑 TP 值、FP32 主参数开关、Critic 归属变化 | 分别报告对应策略不匹配 |
+
+随后执行实际加载组。预留至少两份完整断点的可用空间及日志空间。每个受损输入使用独立进程，临时分片副本在阶段结束后释放。
+
+```bash
+bash tests/st/run_a3_4l8e_resume.sh err-load
+```
+
+| 用例 | 变化 | 验收重点 |
+| --- | --- | --- |
+| ERR-005 | 在副本中截断模型分片 | 加载失败须有截断或格式错误证据 |
+| ERR-006 | 截断 Rank 3 的运行状态分片 | 运行状态含优化器、RNG 等，不能单独归因于 Adam |
+| ERR-013 | 恢复时将 shuffle 从 true 改为 false | 实际读取下一批并与干净对照比较，记录静默样本偏移 |
+| ERR-014 | 互换 Rank 0 和 1 的运行状态，适配目标元数据文件名 | 检查能否发现错误的 Rank 归属，比较解码状态 |
+| ERR-015 | 保持 safetensors 文件长度与头部不变，翻转张量数据区一位 | 检查框架是否检测损坏及是否静默加载不同权重 |
+
+也可用 `err-all` 共享一次基线和干净对照执行全部 15 项，或用 `err-005`、`err-006`、`err-013`、`err-014`、`err-015` 单独复测。
+每次启动受 RL_ST_TIMEOUT 限制。进程异常、超时或干净对照失败会终止该组，未执行项不能计为通过。
+ERR-013～015 可能暴露框架能力缺口，不保证全部通过。缺证或无法归因的异常计为 INCONCLUSIVE，拒载理由不符不能通过。
+静默样本偏移、静默状态偏移或错误放行均计为 FAIL。阶段退出码为 0 仅说明探针运行完成，最终看 result.json 中的 cases、errors 和 missing。
+
+按控制台实际目录打包证据，保留报告、变更记录、Rank 结果和阶段日志，排除权重及引用视图。
+
+```bash
+(
+  cd "$RL_ST_RESULT_ROOT" || exit 1
+  run=err-load-替换为本轮后缀
+  tar -czf "$run-evidence.tar.gz" --exclude=checkpoints --exclude=views \
+    --exclude='*-runtime' --exclude=torch_extensions --exclude=wandb \
+    "$run"/report.md "$run"/result.json "$run"/phase-*.log "$run"/phase-*.yaml "$run"/tx-*/*.json
+)
+```
 
 ## 4. 正式测试期间应看到什么
 

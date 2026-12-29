@@ -170,6 +170,8 @@ def _install(stack, trainer, record, transaction_dir=None):
         if record["job"] == "D":
             record["rng_control"] = dict(pre_load=rng_snapshot())
         original_begin(current)
+        if record["job"].startswith("tx-err-"):
+            record["begin_returned"] = True
         mark("begin.after")
         if manager.load_path:
             rng = _rng(trainer)
@@ -303,7 +305,14 @@ def observe(job, output, entry):
                 if job in ("tx-first", "tx-fallback", "tx-overwrite", "tx-post"):
                     from tests.st._transaction_probe import install
                     install(stack, backend, trainer, record, Path(output), dist.barrier)
-                original(trainer)
+                if job.startswith("tx-err-"):
+                    from tests.st._checkpoint_errors import probe
+                    try:
+                        probe(trainer, record, Path(output))
+                    finally:
+                        trainer.lifecycle.close()
+                else:
+                    original(trainer)
                 record["closed"] = True
         finally:
             trainer.state.max_steps = maximum

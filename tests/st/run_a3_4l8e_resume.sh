@@ -8,11 +8,13 @@ case "$action" in
   -h|--help)
     cat <<'HELP'
 Usage: bash tests/st/run_a3_4l8e_resume.sh check|preflight|reload|reload-diag|resume|txn-first|txn-fallback|txn-overwrite|txn-post|txn-all
+Negative tests: err-meta|err-load|err-all|err-005|err-006|err-013|err-014|err-015
 Set absolute paths in RL_ST_MODEL, VLLM_MODEL, RL_ST_DATA and RL_ST_RESULT_ROOT.
 See docs/checkpoint_resume_4l8e.zh.md. The optional txn-* cases terminate their own jobs.
 HELP
     exit 0 ;;
   check|preflight|reload|reload-diag|resume|txn-first|txn-fallback|txn-overwrite|txn-post|txn-all) ;;
+  err-meta|err-load|err-all|err-005|err-006|err-013|err-014|err-015) ;;
   *) echo "Run bash $0 --help for usage" >&2; exit 2 ;;
 esac
 commit=$(git rev-parse --verify HEAD)
@@ -131,7 +133,8 @@ case "$action" in
     df -h "$RL_ST_RESULT_ROOT" /dev/shm
     free -h
     python -m pytest -q tests/ut/utils/resume_harness_checks.py tests/ut/utils/test_resume_diagnostics.py \
-      tests/ut/data/test_loader_rng.py tests/ut/utils/test_checkpoint_transactions.py
+      tests/ut/data/test_loader_rng.py tests/ut/utils/test_checkpoint_transactions.py \
+      tests/ut/utils/test_checkpoint_errors.py
     python -m tests.st._resume_loader_rng
     python -m pytest -q --collect-only tests/st/checkpoint_resume.py
     python - <<'PY'
@@ -159,6 +162,10 @@ PY
       export PREFLIGHT_ONLY=0 MODE=reload RELOAD_ATOL=0.01
     fi
     timeout -k 60s "${RL_ST_TIMEOUT}s" bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 8 1
+    ;;
+  err-*)
+    export STEPS=10
+    python -m tests.st.checkpoint_transactions "$action"
     ;;
   txn-*)
     export STEPS=10

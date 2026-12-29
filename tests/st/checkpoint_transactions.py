@@ -36,6 +36,7 @@ CASES = {
     "overwrite": ("TXN-003", 4, "overwrite_invalidated"),
     "post": ("TXN-004", 4, "after_replace"),
 }
+ERROR_GROUPS = ("err-meta", "err-load", "err-all", "err-005", "err-006", "err-013", "err-014", "err-015")
 MARKER = "checkpoint_complete.json"
 
 
@@ -141,6 +142,8 @@ def _run(case, root, report, checks):
             master = runtime.available_port()
         config = prepare_job(job, port, model, data, root, rollout)
         config["train"]["max_steps"] = 10
+        if job == "tx-err-013":
+            config["data"]["shuffle"] = False
         if source:
             config["train"]["checkpoint"]["load_path"] = str(source)
         configure_engram_plan(config["train"], checkpoint_text(model))
@@ -161,6 +164,19 @@ def _run(case, root, report, checks):
         for key in ("train", "data"):
             _require(config[key] == prepared[key], f"{job} changed {key} configuration")
         return directory
+
+    if case in ERROR_GROUPS:
+        from tests.st._checkpoint_errors import run_errors
+        fixture = phase("tx-retry")
+        source = fixture / "checkpoints/step_2"
+        _complete(source, 2)
+        before = _identity(source)
+        report["load_path"] = str(source)
+        try:
+            run_errors(case, root, phase, source, checks, report)
+        finally:
+            _require(_identity(source) == before, "Negative test modified its source")
+        return
 
     original = phase("tx-" + case, crash=True)
     hit = report["fault"] = _read(original / "hit.json")
@@ -194,10 +210,11 @@ def _run(case, root, report, checks):
 
 def run(case):
     """Keep all artifacts in a fresh directory and never discover external checkpoints."""
-    root = Path(os.environ["RL_ST_RESULT_ROOT"]).resolve() / f"txn-{case}-{uuid.uuid4().hex[:12]}"
+    label = case if case in ERROR_GROUPS else f"txn-{case}"
+    root = Path(os.environ["RL_ST_RESULT_ROOT"]).resolve() / f"{label}-{uuid.uuid4().hex[:12]}"
     root.mkdir(mode=0o700, parents=True)
     print(root, flush=True)
-    report = dict(case=CASES[case][0], jobs={}, status="FAIL")
+    report = dict(case="ERR" if case in ERROR_GROUPS else CASES[case][0], jobs={}, status="FAIL")
     checks = Checks()
     try:
         report["commit"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=runtime.ROOT,
@@ -214,6 +231,8 @@ def run(case):
         (root / "result.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         lines = [f"# {report['case']} {case} {report['status']}", "", report.get("commit", ""), "",
                  f"Checks {checks.count}", "", str(report.get("fault", "")), "", report.get("load_path", ""), ""]
+        for key, outcome in sorted(report.get("cases", {}).items()):
+            lines.append(f"- {key} {outcome['status']} {outcome['reason']}")
         for job, info in report["jobs"].items():
             lines.append(f"- [{job}](phase-{info['phase']}.log) exit {info.get('exit')}")
         lines.extend(["", report.get("reason", ""), *checks.errors, *checks.missing])
@@ -228,7 +247,7 @@ def _terminate(signum, frame):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=[*CASES, "all"])
+    parser.add_argument("case", choices=[*CASES, "all", *ERROR_GROUPS])
     selected = parser.parse_args().case
     os.environ["RL_ST_REQUIRED"] = "1"
     isolate()
