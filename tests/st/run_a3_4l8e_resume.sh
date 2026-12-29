@@ -134,7 +134,7 @@ case "$action" in
     free -h
     python -m pytest -q tests/ut/utils/resume_harness_checks.py tests/ut/utils/test_resume_diagnostics.py \
       tests/ut/data/test_loader_rng.py tests/ut/utils/test_checkpoint_transactions.py \
-      tests/ut/utils/test_checkpoint_errors.py
+      tests/ut/utils/test_checkpoint_errors.py tests/ut/utils/test_checkpoint_integrity.py
     python -m tests.st._resume_loader_rng
     python -m pytest -q --collect-only tests/st/checkpoint_resume.py
     python - <<'PY'

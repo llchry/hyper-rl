@@ -31,7 +31,7 @@ from tests.ut.utils.resume_harness_checks import _job
 
 def _commit(path, step):
     path.mkdir(parents=True, exist_ok=True)
-    probe.write_event(path / txn.MARKER, dict(step=step, world_size=8, schema=2))
+    probe.write_event(path / txn.MARKER, dict(step=step, world_size=8, schema=txn.CHECKPOINT_SCHEMA))
     probe.write_event(path / "extra_state.json", dict(global_step=step))
     for rank in range(8):
         (path / f"rank_{rank}").mkdir(exist_ok=True)

@@ -31,6 +31,9 @@ import yaml
 from transformers import AutoConfig
 
 from hyper_rl.reward_model.scoring import scorer_fingerprint
+from hyper_rl.trainer.checkpoint_integrity import (
+    CHECKPOINT_SCHEMA, file_digest, rank_manifest, sampler_settings, verify_rank,
+)
 from hyper_rl.utils.monitoring.config import sanitize_config
 
 from hyper_parallel import SkipDTensorDispatch
@@ -118,9 +121,6 @@ def _clone_shared_checkpoint_tensors(
     return state_dict, tuple(cloned_aliases)
 
 
-CHECKPOINT_SCHEMA = 2
-
-
 @dataclass
 class CheckpointResources:
     """Explicit live state needed for checkpoint IO; no trainer or rollout ownership."""
@@ -204,7 +204,8 @@ class RLCheckpointManager:
                 manifest = json.load(handle)
             if not isinstance(manifest, dict):
                 raise RuntimeError("Checkpoint completion manifest must be an object")
-            if manifest.get("schema") != CHECKPOINT_SCHEMA:
+            schema = manifest.get("schema")
+            if schema not in (2, CHECKPOINT_SCHEMA) or (schema == 2 and "shards" in manifest):
                 raise RuntimeError("Unsupported checkpoint schema; historical checkpoints are not compatible")
             world_size = dist.get_world_size()
             if int(manifest.get("world_size", -1)) != world_size:
@@ -236,6 +237,11 @@ class RLCheckpointManager:
             if (any(not isinstance(value, int) or isinstance(value, bool) for value in (step, manifest_step))
                     or step < 0 or manifest_step != step):
                 raise RuntimeError("Checkpoint manifest step and training global_step must match nonnegative integers")
+            if schema == 2:
+                logger.warning("Legacy schema 2 checkpoint lacks sampler and file integrity checks: %s", checkpoint_dir)
+                return
+            settings = sampler_settings(self.resolved_config, self.resources.train_dataloader)
+            verify_rank(checkpoint_dir, dist.get_rank(), world_size, settings, manifest)
 
         self.run_synchronized("checkpoint resume preflight", validate_files)
 
@@ -444,9 +450,22 @@ class RLCheckpointManager:
             return _rank_local_optimizer_state(self.resources.actor.optimizer.state_dict())
 
     def _write_metadata(self, checkpoint_dir: Path, state: Any) -> None:
-        """Persist resolved configuration and publish the completion marker."""
+        """Publish only after all ranks have fingerprinted their completed writes."""
+        world = dist.get_world_size()
+        local = {}
+
+        def fingerprint() -> None:
+            settings = sampler_settings(self.resolved_config, self.resources.train_dataloader)
+            local.update(rank_manifest(checkpoint_dir, dist.get_rank(), world, settings))
+
+        # Synchronize local IO failures before entering another collective.
+        self.run_synchronized("checkpoint shard checksums", fingerprint)
+        shards = [local] * world
+        if world > 1:
+            dist.all_gather_object(shards, local)
+
         def write() -> None:
-            """Atomically publish rank-zero metadata after all state is durable."""
+            """Publish rank-zero metadata after every distributed write returned."""
             if dist.get_rank() != 0:
                 return
             step = int(state.global_step)
@@ -476,7 +495,8 @@ class RLCheckpointManager:
             temporary = checkpoint_dir / f".{manifest_path.name}.{os.getpid()}.tmp"
             with temporary.open("w", encoding="utf-8") as handle:
                 json.dump(
-                    {"schema": CHECKPOINT_SCHEMA, "step": step, "world_size": dist.get_world_size(),
+                    {"schema": CHECKPOINT_SCHEMA, "step": step, "world_size": world,
+                     "shards": shards, "progress_digest": file_digest(checkpoint_dir / "extra_state.json"),
                      "critic": getattr(self.resources, "critic", None) is not None,
                      "reward_model_scorer": (None if "reward_model" not in self.resolved_config
                                              else scorer_fingerprint(self.resolved_config["reward_model"])),

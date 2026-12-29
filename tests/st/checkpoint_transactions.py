@@ -25,6 +25,7 @@ import uuid
 import yaml
 
 from hyper_rl.config.deepseek_v41 import checkpoint_text, configure_engram_plan, validate_deepseek_v41_parallel
+from hyper_rl.trainer.checkpoint_integrity import CHECKPOINT_SCHEMA
 from tests.st import st_runtime as runtime
 from tests.st._transaction_supervisor import isolate, supervise
 from tests.st.checkpoint_resume import FLASH, _flash_assets, _identity, prepare_job
@@ -50,7 +51,7 @@ def _require(ok, message):
 
 
 def _marker(data, step):
-    _require((data["step"], data["world_size"], data["schema"]) == (step, 8, 2),
+    _require((data["step"], data["world_size"], data["schema"]) == (step, 8, CHECKPOINT_SCHEMA),
              f"Wrong completion manifest at step {step}")
 
 

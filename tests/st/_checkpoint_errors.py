@@ -167,9 +167,18 @@ def classify(case, outcomes):
     reasons = [item.get("error", "") for item in outcomes]
     if case in PREFLIGHT and stages == {"preflight"} and all(PREFLIGHT[case] in e for e in reasons):
         return "PASS", "preflight_rejected"
+    integrity = {
+        5: r"Checkpoint size mismatch: [^/\\ ]+",
+        6: r"Checkpoint size mismatch: rank_3/",
+        14: r"Checkpoint (?:file list mismatch on rank [01]|checksum mismatch: rank_[01]/|"
+            r"size mismatch: rank_[01]/|rank mismatch for rank [01])",
+        15: r"Checkpoint checksum mismatch: [^/\\ ]+\.safetensors",
+    }
+    if case in integrity and stages == {"preflight"} and all(re.search(integrity[case], e) for e in reasons):
+        return "PASS", "preflight_rejected"
     signatures = {
         13: r"(dataloader|dataset|shuffle|sampler).{0,50}(mismatch|incompatible|differs)",
-        15: r"checksum mismatch|digest mismatch|integrity check failed",
+        15: r"model (checksum mismatch|digest mismatch|integrity check failed)",
     }
     if case in signatures and len(stages) == 1 and stages <= {"load", "preflight"}:
         if all(re.search(signatures[case], e, re.I) for e in reasons):
@@ -270,4 +279,7 @@ def run_errors(group, root, phase, source, checks, report):
                     continue
                 report.setdefault("mutations", {})[job] = mutation
             ranks = _records(phase(job, target))
-            record(case, _evaluate(case, ranks, control))
+            verdict = _evaluate(case, ranks, control)
+            if verdict == ("PASS", "load_rejected"):
+                verdict = ("FAIL", "rejected_only_after_preflight")
+            record(case, verdict)

@@ -156,7 +156,7 @@ bash tests/st/run_a3_4l8e_resume.sh check
 | HF 顶层 model_type | deepseek_v4 或 deepseek_v41 |
 | HF 顶层 architectures | 包含 DeepseekV41ForCausalLM |
 | HF 的 v41_model_mode | validation_crop，在存在 text_config 时检查其内部字段 |
-| 自检及入口收集 | A3 Linux 预期 125 passed，1 test collected，包含独立会话子进程清理自检 |
+| 自检及入口收集 | A3 Linux 预期 136 passed，1 test collected，包含独立会话子进程清理自检 |
 | 设备与数据 | 8 个可见训练设备，训练集至少 48 行，具备所需两列 |
 
 检查使用 PyArrow 读取元数据，不显示具体样本。若缺少 PyArrow，先在训练环境准备对应读表依赖。工具自检是合成证据检查，尚未训练模型。
@@ -321,15 +321,22 @@ bash tests/st/run_a3_4l8e_resume.sh err-load
 
 | 用例 | 变化 | 验收重点 |
 | --- | --- | --- |
-| ERR-005 | 在副本中截断模型分片 | 加载失败须有截断或格式错误证据 |
+| ERR-005 | 在副本中截断模型分片 | 预检发现文件大小不匹配 |
 | ERR-006 | 截断 Rank 3 的运行状态分片 | 运行状态含优化器、RNG 等，不能单独归因于 Adam |
-| ERR-013 | 恢复时将 shuffle 从 true 改为 false | 实际读取下一批并与干净对照比较，记录静默样本偏移 |
+| ERR-013 | 恢复时将 shuffle 从 true 改为 false | 预检拒绝采样配置变化，若放行则比较实际样本 |
 | ERR-014 | 互换 Rank 0 和 1 的运行状态，适配目标元数据文件名 | 检查能否发现错误的 Rank 归属，比较解码状态 |
 | ERR-015 | 保持 safetensors 文件长度与头部不变，翻转张量数据区一位 | 检查框架是否检测损坏及是否静默加载不同权重 |
 
 也可用 `err-all` 共享一次基线和干净对照执行全部 15 项，或用 `err-005`、`err-006`、`err-013`、`err-014`、`err-015` 单独复测。
 每次启动受 RL_ST_TIMEOUT 限制。进程异常、超时或干净对照失败会终止该组，未执行项不能计为通过。
-ERR-013～015 可能暴露框架能力缺口，不保证全部通过。缺证或无法归因的异常计为 INCONCLUSIVE，拒载理由不符不能通过。
+新断点使用 Schema 3。每个 Rank 保存采样配置和按相对路径绑定的文件长度、SHA-256 摘要。
+预检在 DCP 解码前验证采样配置、进度和分片。对旧 Schema 2 保留兼容加载并明确告警，无法追溯验证旧分片内容。
+摘要用于发现意外损坏，不防护同时修改文件与清单的行为。校验会增加保存和恢复的磁盘读取量。
+采样检查覆盖 shuffle、seed、批大小、样本数量与 DP 位置，无法识别长度相同的数据集内容替换。
+
+修复回归请执行 `bash tests/st/run_a3_4l8e_resume.sh err-all`，15 项都应返回 `PASS preflight_rejected`。
+若直到加载阶段才拒绝，记为 `rejected_only_after_preflight`。缺证或无法归因的异常计为 INCONCLUSIVE。
+随后运行 `resume` 和 `txn-all` 确认新格式的正常续训及中断恢复。
 静默样本偏移、静默状态偏移或错误放行均计为 FAIL。阶段退出码为 0 仅说明探针运行完成，最终看 result.json 中的 cases、errors 和 missing。
 
 按控制台实际目录打包证据，保留报告、变更记录、Rank 结果和阶段日志，排除权重及引用视图。

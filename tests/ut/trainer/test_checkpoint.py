@@ -188,6 +188,10 @@ def test_save_persists_distributed_and_device_rng_state(
     """Actor state is collective while RNG and dataloader state remain rank-local."""
     manager, _ = _manager(tmp_path)
     saves = []
+    directory = manager.directory(1)
+    (directory / "rank_0").mkdir(parents=True)
+    (directory / "_rank0_.safetensors").write_bytes(b"model")
+    (directory / "rank_0/_rank0_.bytes").write_bytes(b"runtime")
     dispatch = MagicMock()
     monkeypatch.setattr(checkpoint_backend, "SkipDTensorDispatch", lambda: dispatch)
     monkeypatch.setattr(checkpoint_backend.dist, "get_rank", lambda: 0)
@@ -609,6 +613,25 @@ def test_dcp_roundtrip_restores_weights_and_adam_moments(
     assert len(restored_rng) == 2
 
 
+def test_legacy_checkpoint_load_warns_but_current_manifest_is_required(tmp_path, monkeypatch, caplog):
+    """Allow schema 2 with a warning, and never silently accept an incomplete schema 3."""
+    manager, _ = _manager(tmp_path)
+    directory = manager.directory(1)
+    (directory / "rank_0").mkdir(parents=True)
+    (directory / "extra_state.json").write_text('{"global_step": 1}', encoding="utf-8")
+    marker = directory / "checkpoint_complete.json"
+    manifest = {"schema": 2, "world_size": 1, "step": 1}
+    marker.write_text(json.dumps(manifest), encoding="utf-8")
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 1)
+    manager.validate_resume()
+    assert "Legacy schema 2" in caplog.text
+    manifest["schema"] = CHECKPOINT_SCHEMA
+    marker.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="shard manifest is incomplete"):
+        manager.validate_resume()
+
+
 @pytest.mark.parametrize("schema", [None, 1, 999])
 def test_resume_rejects_historical_or_unknown_schema(tmp_path, schema):
     """Reject incompatible formats before touching model or optimizer state."""
@@ -647,6 +670,11 @@ def test_ranks_write_their_own_runtime_in_one_synchronized_phase(
 
     manager.run_synchronized = synchronize
     monkeypatch.setattr(checkpoint_backend, "dcp_save", save)
+    monkeypatch.setattr(checkpoint_backend.dist, "all_gather_object", lambda outputs, local: None)
+    directory = manager.directory(1)
+    (directory / f"rank_{rank}").mkdir(parents=True)
+    (directory / "_rank0_.safetensors").write_bytes(b"model")
+    (directory / f"rank_{rank}/runtime.bytes").write_bytes(b"runtime")
     manager.save(SimpleNamespace(global_step=1, epoch=0, consumed_samples=8, consumed_tokens=16))
 
     observed_phases = [phase for phase in phases if phase.startswith("checkpoint rank-state save")]
