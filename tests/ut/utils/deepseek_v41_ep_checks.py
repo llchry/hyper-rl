@@ -51,6 +51,19 @@ def _inputs(root: Path) -> dict:
     return actor
 
 
+def _expected_plan():
+    """Preserve the shipped plan with the installed EP factory location."""
+    expected = ep.load_config(str(ep.BASE), [])["train"]["plan_overrides"]
+    if ep.find_spec("hyper_parallel.models.deepseek_v41.checkpoint_mapping") is not None:
+        from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import deepseek_v41_ep_compute_fn
+
+        target = next(rule for rule in expected if rule["match"] == "*.mlp.forward")
+        target["replace"]["implementation"]["_target_"] = (
+            f"{deepseek_v41_ep_compute_fn.__module__}.{deepseek_v41_ep_compute_fn.__name__}"
+        )
+    return expected
+
+
 @pytest.mark.parametrize("degree,shard", [(1, 1), (2, 4), (4, 2), (8, 1)])
 def test_flash_recipe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, degree: int, shard: int) -> None:
     """Pass the production validator without changing the shipped model overrides."""
@@ -66,7 +79,7 @@ def test_flash_recipe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, degree: i
     assert config["data"]["answer_column"] == "answer"
     assert config["rollout"]["vllm"]["model_implementation"] == "native"
     assert config["rollout"]["vllm"]["enable_expert_parallel"] is False
-    assert config["train"]["plan_overrides"] == ep.load_config(str(ep.BASE), [])["train"]["plan_overrides"]
+    assert config["train"]["plan_overrides"] == _expected_plan()
 
 
 @pytest.mark.parametrize("degree", [1, 8])
@@ -77,7 +90,7 @@ def test_parity_engram_plan(tmp_path, degree, layers):
     actor.update(num_hidden_layers=2, v41_engram_layer_ids=layers)
     ep.save_json(tmp_path / "actor/config.json", actor)
     cfg = ep.recipe(tmp_path, tmp_path, tmp_path, degree, 18501, rollout=False)
-    base = ep.load_config(str(ep.BASE), [])["train"]["plan_overrides"]
+    base = _expected_plan()
     expected = [rule for rule in base if layers or rule["match"] != "model.layers.*.engram"]
     assert cfg["train"]["plan_overrides"] == expected
 

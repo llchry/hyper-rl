@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from copy import deepcopy
+from importlib.util import find_spec
 import json
 from pathlib import Path
 import re
@@ -28,15 +29,67 @@ from hyper_parallel.components.checkpoint.quantized_hf_storage import (
     build_quantized_hf_reader,
     validate_quantization_config,
 )
-from hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model import (
-    _write_hf_crop_index,
-    build_layer_cropped_config,
-    select_layer_crop_parameters,
-)
 from safetensors import safe_open
 from safetensors.torch import save_file
 
 from .deepseek_v41_ep import ARCH, INDEX, MAX_BYTES, PROFILES, check_dimensions, read_json, save_json
+
+
+def _build_prefix_config(source, destination, *, text_layers, vision_layers=0, engram_assets_path=None):
+    """Translate released text fields into the model recipe used by current HyperParallel."""
+    from hyper_parallel.models.deepseek_v41.configuration_deepseek_v41 import build_config
+
+    text = source["text_config"]
+    if vision_layers or not 1 <= text_layers <= text["num_hidden_layers"]:
+        raise ValueError("Expected a nonempty text-only decoder prefix")
+    fields = {key: text[key] for key in (
+        "vocab_size", "hidden_size", "moe_intermediate_size", "num_attention_heads", "num_key_value_heads",
+        "head_dim", "q_lora_rank", "o_lora_rank", "o_groups", "num_experts_per_tok", "n_routed_experts",
+        "n_shared_experts", "scoring_func", "norm_topk_prob", "routed_scaling_factor", "max_position_embeddings",
+        "rope_theta", "compress_rope_theta", "hc_mult", "hc_sinkhorn_iters", "hc_eps", "swiglu_limit",
+        "sliding_window", "index_n_heads", "index_head_dim", "index_topk", "hidden_act", "initializer_range",
+        "rms_norm_eps", "tie_word_embeddings", "attention_bias", "attention_dropout",
+    )}
+    fields.update({key: source[key] for key in ("pad_token_id", "bos_token_id", "eos_token_id")})
+    for key in ("kv_source_layer_ids", "index_source_layer_ids", "engram_layer_ids"):
+        fields["v41_" + key] = [i for i in text[key] if i < text_layers]
+    candidate = text.get("candidate_source_layer_id", -1)
+    fields.update(
+        num_hidden_layers=text_layers, partial_rotary_factor=text["qk_rope_head_dim"] / text["head_dim"],
+        rope_parameters=deepcopy(text["rope_scaling"]), v41_compress_ratios=text["compress_ratios"][:text_layers],
+        v41_candidate_source_layer_id=candidate if candidate < text_layers else -1,
+        v41_candidate_topk_blocks=text.get("candidate_topk_blocks", 0) if candidate < text_layers else 0,
+        v41_candidate_block_size=text.get("candidate_block_size", 1), v41_engram_head_dim=text["engram_head_dim"],
+        v41_model_mode="validation_crop", v41_vision_num_hidden_layers=0,
+    )
+    if fields["v41_engram_layer_ids"]:
+        from hyper_parallel.models.deepseek_v41.engram_assets import _released_engram_assets
+
+        if not engram_assets_path:
+            raise ValueError("Retained Engram layers require --engram-assets")
+        assets = _released_engram_assets(source, engram_assets_path)
+    else:
+        assets = dict(source_model_type=source["model_type"], num_hidden_layers=text_layers, layer_ids=[],
+                      num_embeddings=[], head_dim=text["engram_head_dim"], bucket_base=text["engram_vocab_size"],
+                      table_pad_multiple=1)
+    destination.mkdir(parents=True, exist_ok=True)
+    path = destination / "engram_assets.json"
+    save_json(path, assets)
+    config = build_config(fields, str(path))
+    config.save_pretrained(destination)
+    return config
+
+
+# Detect the layout without swallowing errors from dependencies inside either implementation.
+if find_spec("hyper_parallel.models.deepseek_v41.checkpoint_mapping") is not None:
+    from hyper_parallel.models.deepseek_v41.checkpoint_mapping import (
+        _write_hf_crop_index, select_layer_crop_parameters,
+    )
+    build_layer_cropped_config = _build_prefix_config
+else:
+    from hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model import (
+        _write_hf_crop_index, build_layer_cropped_config, select_layer_crop_parameters,
+    )
 
 
 def _select(weights: dict, layers: int, experts: int) -> dict:

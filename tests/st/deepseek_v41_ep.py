@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from importlib.util import find_spec
 import json
 import math
 from pathlib import Path
@@ -184,9 +185,16 @@ def recipe(root: Path, data: Path, output: Path, ep: int, port: int, *, rollout:
     config = load_config(str(BASE), [])
     actor_path = actor_path or root / "actor"
     actor = str(actor_path)
+    plan = config["train"]["plan_overrides"]
+    if find_spec("hyper_parallel.models.deepseek_v41.checkpoint_mapping") is not None:
+        # The model-family refactor moved the EP factory out of adapter.distributed.
+        for rule in plan:
+            if rule["match"] == "*.mlp.forward":
+                rule["replace"]["implementation"]["_target_"] = (
+                    "hyper_parallel.models.deepseek_v41.deepseek_v41_spec.deepseek_v41_ep_compute_fn"
+                )
     # The Tiny template requires Engram. Only an explicitly empty layer list omits it.
     if (actor_path / "config.json").is_file() and checkpoint_text(actor_path).get("engram_layer_ids") == []:
-        plan = config["train"]["plan_overrides"]
         plan[:] = [rule for rule in plan if rule["match"] != "model.layers.*.engram"]
     config["model"].update(weights_path=actor, tokenizer_path=actor)
     config["data"].update(train_path=str(data / "train.parquet"), test_path=str(data / "test.parquet"),
