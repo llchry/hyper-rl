@@ -33,7 +33,7 @@ from tests.st import deepseek_v41_rl as rl
 from tests.st import test_deepseek_v41_rl as launcher
 from tests.st import _deepseek_v41_rl_worker as worker
 from tests.st import _deepseek_v41_crop as crop
-from tests.ut.utils.deepseek_v41_ep_checks import _inputs
+from tests.ut.utils.deepseek_v41_ep_checks import _expected_plan, _inputs
 
 
 def _compact_pair(root, profile, monkeypatch):
@@ -135,8 +135,9 @@ def test_matrix_recipe(tmp_path, monkeypatch, name, world, ep, edp):
     pq.write_table(pa.table({"question": ["q"] * 48, answer: ["a"] * 48}), tmp_path / "train.parquet")
     config, contract = rl.make_recipe(case, 3, tmp_path, tmp_path, 18501)
     matches = [rule["match"] for rule in config["train"]["plan_overrides"]]
-    assert ("model.layers.*.engram" in matches) == (world == 1)
-    assert "*.mlp.forward" in matches and "model.layers.*.self_attn" in matches
+    expected = [r for r in _expected_plan() if world == 1 or r["match"] != "model.layers.*.engram"]
+    assert config["train"]["plan_overrides"] == expected
+    assert "*.mlp.forward" in matches
     validate_config(resolve_vllm_automatic_limits(config), build_algorithm(config["algorithm"]))
     runtime = build_runtime_config(config)
     assert runtime.accelerator.ep_size == ep
@@ -542,3 +543,27 @@ def test_parity_decision(tmp_path, fault):
             assert not result["passed"] and result["forward"]["over_atol"] == 1
             assert result["forward"]["ranks"][5]["worst_index"] == 0
             assert result["gradient_tensors"] == 1 and result["max_nll_delta"] == 0
+
+
+def test_native_flash_launch(tmp_path, monkeypatch):
+    """Native TC05 must keep the EP method and bypass private vLLM patches."""
+    from examples.gsm8k.scripts import deepseek_v41_runtime as runtime
+
+    _inputs(tmp_path)
+    root = _compact_pair(tmp_path, "4l8e", monkeypatch)
+    rl.save_json(root / "actor/engram_assets.json", {"layer_ids": [], "num_embeddings": []})
+    monkeypatch.setenv("DS_EP_CROP", str(root))
+    monkeypatch.setenv("DEEPSEEK_V41_RUNTIME", "native")
+    monkeypatch.setenv("EP", "8")
+    monkeypatch.setenv("EDP_SHARD", "1")
+    for key in ("ENGRAM_ASSETS", "HF_MODEL", "VLLM_MODEL", "TRAIN_DATA"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(runtime, "_plugin_metadata", lambda *_: None)
+    monkeypatch.setattr(runtime.deepseek_v41_compat, "stage_compat", lambda *_: pytest.fail("compat called"))
+    monkeypatch.setattr(Path, "symlink_to", lambda self, dest, **kwargs: shutil.copyfile(dest, self))
+    pq.write_table(pa.table({"question": ["q"] * 24, "answer": ["a"] * 24}), tmp_path / "train.parquet")
+    config, _ = rl.make_recipe(rl.CASES["deep"], 3, tmp_path, tmp_path, 18501)
+    runtime.prepare(tmp_path, config)
+    train = runtime.load_config(str(tmp_path / "launch.yaml"), [])["train"]
+    assert train["accelerator"]["ep"] == 8
+    assert train["plan_overrides"] == [r for r in _expected_plan() if r["match"] != "model.layers.*.engram"]

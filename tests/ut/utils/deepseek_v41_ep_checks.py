@@ -57,6 +57,7 @@ def _expected_plan():
     if ep.find_spec("hyper_parallel.models.deepseek_v41.checkpoint_mapping") is not None:
         from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import deepseek_v41_ep_compute_fn
 
+        expected = [rule for rule in expected if rule["match"] in ("model.embed_tokens", "lm_head", "*.mlp.forward")]
         target = next(rule for rule in expected if rule["match"] == "*.mlp.forward")
         target["replace"]["implementation"]["_target_"] = (
             f"{deepseek_v41_ep_compute_fn.__module__}.{deepseek_v41_ep_compute_fn.__name__}"

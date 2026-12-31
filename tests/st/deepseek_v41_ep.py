@@ -187,6 +187,11 @@ def recipe(root: Path, data: Path, output: Path, ep: int, port: int, *, rollout:
     actor = str(actor_path)
     plan = config["train"]["plan_overrides"]
     if find_spec("hyper_parallel.models.deepseek_v41.checkpoint_mapping") is not None:
+        # The new decoder constructs these families directly. Keep vocabulary and EP method rules.
+        direct = {"PipelinedMhc", "Engram", "CompressedSparseAttention2"}
+        targets = {f"hyper_parallel.components.modules.{name}" for name in direct}
+        plan[:] = [rule for rule in plan
+                   if rule.get("replace", {}).get("implementation", {}).get("_target_") not in targets]
         # The model-family refactor moved the EP factory out of adapter.distributed.
         for rule in plan:
             if rule["match"] == "*.mlp.forward":
