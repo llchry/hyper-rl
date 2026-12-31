@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from the Hyper-RL repository root inside the A3 training environment.
+# Run inside the Ascend training environment with eight visible NPUs.
 set -eo pipefail
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 cd "$repo"
@@ -71,6 +71,7 @@ if [[ ! "$effective_hf" -ef "$RL_ST_MODEL" ]]; then
 fi
 python - <<'PY'
 import json, os, tempfile
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from hyper_rl.config.deepseek_v41 import checkpoint_text, validate_deepseek_v41_parallel
 from tests.st.checkpoint_resume import prepare_job
@@ -79,6 +80,11 @@ def require(ok, reason):
     if not ok:
         raise SystemExit(reason)
 
+for package in ("torch", "torch-npu", "hyper-parallel", "vllm", "vllm-ascend"):
+    try:
+        print(package, version(package))
+    except PackageNotFoundError:
+        print(package, "version metadata unavailable")
 devices = [int(x) for x in os.environ["RL_ST_DEVICES"].split(",")]
 require(len(set(devices)) == len(devices) == 8 and min(devices) >= 0, "Need 8 distinct device IDs")
 hf, vm, data, root = [Path(os.environ[key]).resolve() for key in
@@ -132,7 +138,8 @@ case "$action" in
     npu-smi info
     df -h "$RL_ST_RESULT_ROOT" /dev/shm
     free -h
-    python -m pytest -q tests/ut/utils/resume_harness_checks.py tests/ut/utils/test_resume_diagnostics.py \
+    python -m pytest -q tests/ut/trainer/test_deepseek_v41_parallel.py::TestImageCompatibility \
+      tests/ut/utils/resume_harness_checks.py tests/ut/utils/test_resume_diagnostics.py \
       tests/ut/data/test_loader_rng.py tests/ut/utils/test_checkpoint_transactions.py \
       tests/ut/utils/test_checkpoint_errors.py tests/ut/utils/test_checkpoint_integrity.py
     python -m tests.st._resume_loader_rng
@@ -145,6 +152,15 @@ import pyarrow.parquet as pq
 print("Torch", torch.__version__, "visible NPUs", torch.npu.device_count())
 if torch.npu.device_count() != 8:
     raise SystemExit("Expected 8 visible devices")
+device_name = torch.npu.get_device_name(0)
+print("NPU", device_name)
+if any(marker in device_name for marker in ("Ascend950", "Ascend910_95")):
+    try:
+        from cann_ops_transformer import sparse_flash_mla_grad_metadata
+    except ImportError as error:
+        print("WARNING: A5 fused sparse MLA backward requires sparse_flash_mla_grad_metadata:", error)
+    else:
+        print("A5 sparse_flash_mla_grad_metadata import passed")
 f = pq.ParquetFile(Path(os.environ["RL_ST_DATA"])/"train.parquet")
 print("rows", f.metadata.num_rows, "columns", f.schema_arrow.names)
 if f.metadata.num_rows < 48 or not {"question", "answer"} <= set(f.schema_arrow.names):

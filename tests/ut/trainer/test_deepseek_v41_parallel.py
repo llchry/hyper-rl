@@ -25,6 +25,7 @@ from unittest.mock import patch
 
 import torch
 
+from examples.gsm8k.scripts import deepseek_v41_compat as compat_runtime
 from examples.gsm8k.scripts.deepseek_v41_compat import topk_hash_softplus_sqrt
 from examples.gsm8k.scripts.deepseek_v41_runtime import prepare
 from hyper_rl.config.deepseek_v41 import engram_config, validate_deepseek_v41_parallel
@@ -32,6 +33,51 @@ from hyper_rl.config.loader import load_config
 from hyper_rl.weight_sync.deepseek_v41_reload import is_restored_layer, verify_sink_reload
 from hyper_rl.workers.adapters.deepseek_v41 import bind_dense_batch_forward
 from tests.support.repo_paths import repo_root
+
+
+class TestImageCompatibility(unittest.TestCase):
+    """Exercise image-specific source layouts without importing vLLM."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def test_legacy_shutdown_order(self):
+        """Reorder the original guarded pair once and preserve the rest of the method."""
+        header = "class AsyncLLM:\n    def shutdown(self):\n"
+        engine = "        if self.engine_core:\n            self.engine_core.shutdown()\n"
+        cancel = ("        handler = self.output_handler\n"
+                  "        if handler:\n            cancel_task_threadsafe(handler)\n")
+        path = self.root / "async_llm.py"
+        path.write_text(header + engine + cancel)
+        for _ in range(2):
+            compat_runtime._shutdown_order(path)
+            self.assertEqual(path.read_text(), header + cancel + engine)
+
+    def test_image_shutdown_layouts(self):
+        """Retain additional cleanup, shared blocks, changed APIs and ambiguous methods."""
+        path = self.root / "async_llm.py"
+        header = "class AsyncLLM:\n    def shutdown(self):\n"
+        engine = "        self.engine_core.shutdown()\n"
+        cancel = "        handler = self.output_handler\n        cancel_task_threadsafe(handler)\n"
+        for body in (engine + "        self.cleanup()\n" + cancel, engine + engine + cancel,
+                     "        if self.running:\n            self.engine_core.shutdown()\n"
+                     "            cancel_task_threadsafe(handler)\n", "        self.close()\n"):
+            with self.subTest(body=body):
+                path.write_text(header + body)
+                with self.assertLogs(compat_runtime.__name__, level="WARNING"):
+                    compat_runtime._shutdown_order(path)
+                self.assertEqual(path.read_text(), header + body)
+
+    def test_image_reload_diagnostics(self):
+        """Keep unknown reload implementations and their original diagnostics intact."""
+        path = self.root / "layerwise.py"
+        source = "def reload(layer):\n    layer.restore_and_verify()\n"
+        path.write_text(source)
+        with self.assertLogs(compat_runtime.__name__, level="WARNING"):
+            compat_runtime._patch_reload_fallback(path)
+        self.assertEqual(path.read_text(), source)
 
 
 class TestDeepSeekV41Parallel(unittest.TestCase):

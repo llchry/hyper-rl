@@ -6,6 +6,19 @@
 
 文中的通过值均为预期，实际结论以本次运行的报告为准。请按顺序执行，任一阶段失败先定位，保留日志。
 
+### 换用 A5 镜像时
+
+沿用下文 8 卡入口，先执行 `check`、`preflight`、`resume`。记录实际设备、torch-npu、HyperParallel、
+vLLM 和 vLLM-Ascend 版本，并在新结果目录重建基线。A3 的实测结果不代表 A5 已通过。
+
+- `compat` 仅对可识别的旧版关闭顺序及重载日志应用对应补丁。`Keeping image` 或
+  `Keeping original` 表示该处沿用镜像实现。仍须检查进程是否正常退出、权重发布和恢复结果。
+  若镜像已原生支持该模型和所需算子，可单独验证 `DEEPSEEK_V41_RUNTIME=native`。
+- 使用 A5 融合稀疏 MLA 反向路径时，确认 HyperParallel 支持 A5 反向调度，且对应的
+  `cann_ops_transformer` 提供 `sparse_flash_mla_grad_metadata`。导入检查不覆盖真实反向计算。
+- 双机 MN-002、003 使用同一运行时准备逻辑。两机使用相同镜像和运行模式，逐机确认可见设备。
+  MN-001、004、005、006 不启动 vLLM。
+
 双机 16 卡分片保存与加载的独立用例见 [MN-001 双机测试指南](checkpoint_two_node.zh.md)。
 
 ## 1. 进入已有 A3 训练环境

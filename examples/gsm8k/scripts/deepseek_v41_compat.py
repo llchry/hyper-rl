@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import logging
 import os
 from pathlib import Path
 import re
@@ -114,26 +115,56 @@ def _patch_reload_fallback(path: Path) -> None:
                     logger.warning("%s: Failed to load weights", layer.__class__.__name__)"""
     patched, count = re.subn(pattern, replacement, source, flags=re.MULTILINE)
     if count != 1:
-        raise RuntimeError(f"Unexpected vLLM layerwise reload implementation in {path}")
+        logging.getLogger(__name__).warning(
+            "Keeping original vLLM layerwise reload diagnostics in %s (legacy matches=%d)", path, count)
+        return
     path.write_text(patched, encoding="utf-8")
+
+
+def _single_shutdown_call(statement: ast.stmt) -> bool:
+    """Only move standalone calls or simple guards, never compound cleanup blocks."""
+    if isinstance(statement, ast.If):
+        if statement.orelse or len(statement.body) != 1:
+            return False
+        statement = statement.body[0]
+    return isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
 
 
 def _shutdown_order(path: Path) -> None:
     """Cancel the vLLM 0.30 output handler before stopping its producer."""
-    source = path.read_text()
-    cls = next(n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == "AsyncLLM")
-    body = next(n.body for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "shutdown")
-    engine = next(i for i, n in enumerate(body) if "engine_core.shutdown(" in ast.unparse(n))
-    cancel = next(i for i, n in enumerate(body) if "cancel_task_threadsafe(handler)" in ast.unparse(n))
+    source = path.read_text(encoding="utf-8")
+    methods = [method for cls in ast.parse(source).body if isinstance(cls, ast.ClassDef) and cls.name == "AsyncLLM"
+               for method in cls.body if isinstance(method, ast.FunctionDef) and method.name == "shutdown"]
+    body = methods[0].body if len(methods) == 1 else []
+    engines, cancels = [], []
+    for index, statement in enumerate(body):
+        for call in ast.walk(statement):
+            if isinstance(call, ast.Call):
+                if ast.unparse(call.func) in ("engine_core.shutdown", "self.engine_core.shutdown"):
+                    engines.append(index)
+                if ast.unparse(call) == "cancel_task_threadsafe(handler)":
+                    cancels.append(index)
+    # Moving teardown across unfamiliar statements can break dependencies in newer images.
+    if len(engines) != 1 or len(cancels) != 1:
+        logging.getLogger(__name__).warning("Keeping image shutdown in %s (no unique legacy call pair)", path)
+        return
+    engine, cancel = engines[0], cancels[0]
     if cancel < engine:
         return
-    if cancel != engine + 2 or not ast.unparse(body[engine + 1]).startswith("handler ="):
-        raise ValueError("Unexpected AsyncLLM.shutdown implementation")
+    if (cancel != engine + 2 or not ast.unparse(body[engine + 1]).startswith("handler =")
+            or not all(_single_shutdown_call(body[i]) for i in (engine, cancel))
+            or body[engine].end_lineno >= body[engine + 1].lineno):
+        logging.getLogger(__name__).warning(
+            "Keeping image AsyncLLM.shutdown in %s (non-legacy layout, engine line %d, cancel line %d)",
+            path, body[engine].lineno, body[cancel].lineno)
+        return
     lines = source.splitlines(keepends=True)
     start, end = body[engine].lineno - 1, body[engine].end_lineno
     stop = body[cancel].end_lineno
     lines[start:stop] = lines[end:stop] + lines[start:end]
-    path.write_text("".join(lines))
+    patched = "".join(lines)
+    ast.parse(patched)
+    path.write_text(patched, encoding="utf-8")
 
 
 def _package(name: str) -> Path:
