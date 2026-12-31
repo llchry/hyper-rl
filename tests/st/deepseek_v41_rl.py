@@ -38,6 +38,7 @@ import yaml
 from hyper_rl.config.deepseek_v41 import validate_deepseek_v41_parallel
 from .deepseek_v41_ep import ARCH, check_metrics, check_rank_reports, check_traffic, preflight, recipe, save_json
 from .st_cases import REPO_ROOT
+from . import _v41_router
 from .st_evidence import read_json, require
 from .st_runtime import execute
 
@@ -181,6 +182,8 @@ def summarize(root: Path, name: str, run_id: str, strict: bool) -> dict:
         require(not strict or result["nonzero_gradient"], "No positive gradient norm")
         nodes.append(info["host"])
     require(sorted(nodes) == result["hosts"], "Host identity mismatch")
+    mode = contract.get("router_mode", "off")
+    result.update(_v41_router.verify_evidence(first, mode, case.local, contract["layers"]))
     return {"case": name, "run_id": run_id, "status": "PASS", "revision": contract["revision"], **result}
 
 
@@ -214,6 +217,8 @@ def _launch(args: argparse.Namespace, cfg: dict, output: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="v41-") as temporary:
         work = Path(temporary)
         runtime.prepare(work, cfg)
+        if args.router_mode != "off":
+            _v41_router.stage(work, output, args.router_mode, runtime)
         env["PYTHONPATH"] = os.pathsep.join([str(work), str(REPO_ROOT), env.get("PYTHONPATH", "")])
         cmd = [sys.executable, "-m", "torch.distributed.run", "--nnodes", str(case.nodes),
                "--node-rank", str(args.node_rank), "--nproc-per-node", str(case.local),
@@ -241,6 +246,9 @@ def _run(args: argparse.Namespace, output: Path, info: dict) -> dict:
     cfg, contract = make_recipe(case, args.steps, Path(os.environ["RL_ST_DATA"]).resolve(), output, args.port)
     runtime_mode = os.environ.setdefault("DEEPSEEK_V41_RUNTIME", "compat")
     require(runtime_mode in ("compat", "native"), "Expected compat or native")
+    if args.router_mode != "off":
+        require(runtime_mode == "native" and args.case == "deep", "Router diagnostics require native TC05")
+    info["router_mode"] = contract["router_mode"] = args.router_mode
     contract.update(run_id=args.run_id, case=args.case, runtime=runtime_mode, port=args.port,
                     strict_grad=args.strict_grad,
                     revision=info["revision"], versions=info["versions"])
@@ -256,6 +264,7 @@ def _run(args: argparse.Namespace, output: Path, info: dict) -> dict:
         print(f"Could not collect npu-smi info: {error}")
     _launch(args, cfg, output)
     result = verify(output, contract, args.node_rank)
+    result.update(_v41_router.verify_evidence(output, args.router_mode, case.local, contract["layers"]))
     if not result["nonzero_gradient"]:
         print("No non-zero gradient observed. Inspect reward/zero_std_groups and training.json.")
     require(not args.strict_grad or result["nonzero_gradient"], "No positive gradient norm")
@@ -266,6 +275,8 @@ def main() -> None:
     """Keep logs and a terminal result even when validation or a worker fails."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=CASES)
+    parser.add_argument("--router-mode", choices=("off", "observe", "repair"), default="off",
+                        help="TC05 only: inspect factory binding or repair a verified stale reference")
     parser.add_argument("--steps", type=int, default=3, help="GRPO steps (minimum 2, default %(default)s)")
     parser.add_argument("--node-rank", type=int, default=0)
     parser.add_argument("--master-addr", default="127.0.0.1")
