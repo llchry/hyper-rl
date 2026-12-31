@@ -27,7 +27,7 @@ import torch
 
 from examples.gsm8k.scripts import deepseek_v41_compat as compat_runtime
 from examples.gsm8k.scripts.deepseek_v41_compat import topk_hash_softplus_sqrt
-from examples.gsm8k.scripts.deepseek_v41_runtime import prepare
+from examples.gsm8k.scripts.deepseek_v41_runtime import _v41_module, prepare
 from hyper_rl.config.deepseek_v41 import engram_config, validate_deepseek_v41_parallel
 from hyper_rl.config.loader import load_config
 from hyper_rl.weight_sync.deepseek_v41_reload import is_restored_layer, verify_sink_reload
@@ -54,6 +54,21 @@ class TestImageCompatibility(unittest.TestCase):
         for _ in range(2):
             compat_runtime._shutdown_order(path)
             self.assertEqual(path.read_text(), header + cancel + engine)
+
+    def test_hyper_parallel_layouts(self):
+        """Select relocated helpers only when the legacy module is absent."""
+        model = self.root / "models" / "deepseek_v41"
+        model.mkdir(parents=True)
+        prefix = "hyper_parallel.models.deepseek_v41."
+        with patch("importlib.util.find_spec", return_value=SimpleNamespace(submodule_search_locations=[self.root])):
+            for old, new in (("tools.prepare_deepseek_v41_assets", "engram_assets"),
+                             ("adapter.distributed.moe_engram_expert_parallel", "deepseek_v41_spec")):
+                (model / f"{new}.py").touch()
+                self.assertEqual(_v41_module(old, new), prefix + new)
+                path = (model / old.replace(".", "/")).with_suffix(".py")
+                path.parent.mkdir(parents=True)
+                path.touch()
+                self.assertEqual(_v41_module(old, new), prefix + old)
 
     def test_image_shutdown_layouts(self):
         """Retain additional cleanup, shared blocks, changed APIs and ambiguous methods."""

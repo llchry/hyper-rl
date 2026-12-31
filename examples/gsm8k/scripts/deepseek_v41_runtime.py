@@ -14,6 +14,7 @@
 # ============================================================================
 """Build a disposable runtime for V4.1 without editing the image or checkpoints."""
 import importlib.metadata
+import importlib.util
 import json
 import math
 import os
@@ -49,13 +50,27 @@ def _view(source: Path, target: Path, *files: str) -> list[Path]:
     return [target / name for name in files]
 
 
+def _v41_module(legacy: str, current: str) -> str:
+    """Resolve moved model helpers without importing the distributed runtime during staging."""
+    spec = importlib.util.find_spec("hyper_parallel")
+    prefix = "hyper_parallel.models.deepseek_v41."
+    if spec and spec.submodule_search_locations:
+        for directory in spec.submodule_search_locations:
+            model = Path(directory) / "models" / "deepseek_v41"
+            if (model / legacy.replace(".", "/")).with_suffix(".py").is_file():
+                return prefix + legacy
+            if (model / f"{current}.py").is_file():
+                return prefix + current
+    return prefix + legacy
+
+
 def _prepare_models(root: Path, hf: Path, rollout: Path, *, crop: bool) -> None:
     """Use Hyper-Parallel's released or already-scaled Engram layout."""
     spec = checkpoint_text(rollout)
     assets = Path(os.environ.get("ENGRAM_ASSETS") or hf / "engram_assets.json").resolve()
     if not assets.is_file() and not os.environ.get("ENGRAM_ASSETS"):
         prepare_assets = importlib.import_module(
-            "hyper_parallel.models.deepseek_v41.tools.prepare_deepseek_v41_assets"
+            _v41_module("tools.prepare_deepseek_v41_assets", "engram_assets")
         ).prepare_deepseek_v41_assets
 
         assets = root / "engram_assets.json"
@@ -112,6 +127,12 @@ def _configure_training(cfg: dict, hf: Path, text: dict) -> None:
     mesh.update(ep=ep, edp_shard=int(os.environ.get("EDP_SHARD") or (world // ep if ep > 1 else 1)))
     validate_deepseek_v41_parallel(cfg, str(hf), environment=os.environ)
     configure_engram_plan(train, text)
+    if ep > 1:
+        legacy = "adapter.distributed.moe_engram_expert_parallel"
+        for rule in train.get("plan_overrides", []):
+            impl = rule.get("replace", {}).get("implementation", {})
+            if impl.get("_target_") == f"hyper_parallel.models.deepseek_v41.{legacy}.deepseek_v41_ep_compute_fn":
+                impl["_target_"] = _v41_module(legacy, "deepseek_v41_spec") + ".deepseek_v41_ep_compute_fn"
     # Let Hyper-Parallel shard aligned vocabularies and gather logits (loss_parallel=false).
     if mesh["tp"] > 1 and text["vocab_size"] % mesh["tp"] == 0:
         plan = train["plan_overrides"]
